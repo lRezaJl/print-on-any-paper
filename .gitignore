@@ -1,2 +1,41 @@
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
+
+# Build & publish outputs (.NET)
+[Bb]in/
+[Oo]bj/
+[Dd]ist/
+[Oo]ut/
+publish/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio & IDE caches
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.cache
+*.rsuser
+
+# Test results & artifacts
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+coverage/
+*.trx
+
+# OS generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# Temp files
+*.tmp
+*.bak
+*.swp
+*~
+

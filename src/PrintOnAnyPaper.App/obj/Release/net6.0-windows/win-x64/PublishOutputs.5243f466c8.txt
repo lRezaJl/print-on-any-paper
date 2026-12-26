@@ -1,3 +1,0 @@
-D:\Projects\print-on-any-paper\dist\portable\PrintOnAnyPaper.pdb
-D:\Projects\print-on-any-paper\dist\portable\PrintOnAnyPaper.Core.pdb
-D:\Projects\print-on-any-paper\dist\portable\PrintOnAnyPaper.exe
