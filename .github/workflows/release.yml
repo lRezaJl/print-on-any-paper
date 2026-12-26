@@ -1,0 +1,128 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number for manual test build (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0-test'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 6 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Resolve version
+        id: version
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag -replace '^v', ''
+          } else {
+            $ver = "${{ inputs.version }}"
+            if (-not $ver) { $ver = "1.0.0-test" }
+            $tag = "v$ver"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Tag: $tag | Version: $ver"
+
+      - name: Ensure Inno Setup is installed
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultIscc)) {
+            Write-Host "Installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Inno Setup is already available."
+          }
+
+      - name: Run tests, publish portable exe, and build installer
+        run: |
+          .\scripts\publish.ps1 -Version "${{ steps.version.outputs.version }}"
+
+      - name: Package release assets and checksums
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $releaseDir = "dist\release"
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+          # 1. Portable ZIP
+          $portableZip = Join-Path $releaseDir "PrintOnAnyPaper-$ver-win-x64-portable.zip"
+          Compress-Archive -Path "dist\portable\PrintOnAnyPaper.exe" -DestinationPath $portableZip -Force
+
+          # 2. Installer EXE
+          $installerExe = Join-Path "dist\installer" "PrintOnAnyPaper-Setup-$ver.exe"
+          if (-not (Test-Path $installerExe)) {
+            throw "Expected installer not found at $installerExe"
+          }
+          Copy-Item $installerExe -Destination $releaseDir
+
+          # 3. SHA256 Checksums
+          $hashLines = Get-ChildItem -Path $releaseDir -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $hashLines | Set-Content -Path (Join-Path $releaseDir "SHA256SUMS.txt") -Encoding utf8NoBOM
+
+          Write-Host "==> Release assets prepared:"
+          Get-ChildItem -Path $releaseDir | Format-Table Name, Length -AutoSize
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrintOnAnyPaper-${{ steps.version.outputs.version }}
+          path: dist/release/*
+          retention-days: 14
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $ver = "${{ steps.version.outputs.version }}"
+          $files = @(Get-ChildItem -Path "dist\release" -File | ForEach-Object { $_.FullName })
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh release view $tag 1>$null 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            Write-Host "Release $tag already exists; uploading assets with --clobber..."
+            & gh release upload $tag @files --clobber
+          } else {
+            $isPrerelease = $ver -match '-'
+            $createArgs = @(
+              "release", "create", $tag
+            ) + $files + @(
+              "--title", "PrintOnAnyPaper $tag",
+              "--generate-notes"
+            )
+            if ($isPrerelease) {
+              $createArgs += "--prerelease"
+            }
+            & gh @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release" }

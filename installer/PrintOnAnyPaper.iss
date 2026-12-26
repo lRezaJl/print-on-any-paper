@@ -2,7 +2,9 @@
 ; Requires dist\portable\PrintOnAnyPaper.exe (run scripts\publish.ps1 first)
 
 #define MyAppName "PrintOnAnyPaper"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "PrintOnAnyPaper"
 #define MyAppExeName "PrintOnAnyPaper.exe"
 
