@@ -37,6 +37,20 @@ public static class SettingsStore
                     loaded.CustomPresets ??= new();
                     loaded.FavoritePresetIds ??= new() { "builtin-a6" };
                     loaded.CollageSettings ??= new();
+                    if (loaded.CollageSettings.SheetWidthMm <= 0 || loaded.CollageSettings.SheetHeightMm <= 0)
+                    {
+                        loaded.CollageSettings.SheetPresetId = "builtin-a4";
+                        loaded.CollageSettings.SheetName = "A4";
+                        loaded.CollageSettings.SheetWidthMm = 210.0;
+                        loaded.CollageSettings.SheetHeightMm = 297.0;
+                    }
+                    else if (string.IsNullOrWhiteSpace(loaded.CollageSettings.SheetPresetId) &&
+                             PaperSizeSpec.CreateA4().Matches(loaded.CollageSettings.SheetWidthMm, loaded.CollageSettings.SheetHeightMm, toleranceMm: 0.5))
+                    {
+                        loaded.CollageSettings.SheetPresetId = "builtin-a4";
+                        if (string.IsNullOrWhiteSpace(loaded.CollageSettings.SheetName))
+                            loaded.CollageSettings.SheetName = "A4";
+                    }
                     loaded.LastPaperSourcePerPrinter = loaded.LastPaperSourcePerPrinter is null
                         ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                         : new Dictionary<string, string>(loaded.LastPaperSourcePerPrinter, StringComparer.OrdinalIgnoreCase);

@@ -2,15 +2,28 @@ using PrintOnAnyPaper.Core.Models;
 
 namespace PrintOnAnyPaper.Core.Services;
 
+public enum CollageResizeHandle
+{
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight
+}
+
 public sealed class CollagePlacement
 {
+    public string TileKey { get; init; } = string.Empty;
     public PrintPageItem Item { get; init; } = null!;
+    public RectMm AutoDestRectMm { get; init; }
     public RectMm DestRectMm { get; init; }
     public RectMm ImageRectMm { get; init; }
     public CropRect SourceCropSubRect { get; init; } = CropRect.Full();
     public bool Rotated90 { get; init; }
     public double ScaleFactor { get; init; } = 1.0;
-    public CollageSizingSource SizingSource { get; init; }
+    public double ScalePercent { get; init; } = CollageItemLayout.DefaultScalePercent;
+    public double FitBaseWidthMm { get; init; }
+    public double FitBaseHeightMm { get; init; }
+    public bool HasManualOffset { get; init; }
 }
 
 public sealed class CollagePage
@@ -181,12 +194,128 @@ internal sealed class MaxRectsBin
 public static class CollagePacker
 {
     private sealed record PackCandidate(
+        string TileKey,
         PrintPageItem Item,
         double TileW,
         double TileH,
         RectMm LocalImageRect,
         CropRect SourceCropSubRect,
-        double ScaleFactor);
+        double ScaleFactor,
+        double ScalePercent,
+        double FitBaseWidthMm,
+        double FitBaseHeightMm);
+
+    /// <summary>
+    /// Computes the 100% base size (in mm) for an item's cropped image fitted inside the collage
+    /// sheet's printable container. Completely independent of item.PaperSize and item.Layout.
+    /// </summary>
+    public static (double BaseWidthMm, double BaseHeightMm) GetContainerFitBase(
+        PrintPageItem item,
+        CollageSettings settings,
+        MarginSpec pageMargin)
+    {
+        double sheetW = Math.Max(20.0, settings.SheetWidthMm);
+        double sheetH = Math.Max(20.0, settings.SheetHeightMm);
+        var printableRect = new RectMm(0, 0, sheetW, sheetH).Inset(pageMargin);
+        double croppedAspect = item.GetEffectiveAspectRatio();
+        return LayoutCalculator.AspectFit(printableRect.Width, printableRect.Height, croppedAspect);
+    }
+
+    /// <summary>
+    /// Finds the largest uniform Collage Scale % (within [MinScalePercent, MaxScalePercent])
+    /// that packs all given items (and their copies) onto a single collage sheet page.
+    /// </summary>
+    public static double ComputeFitAllOnOnePageScalePercent(
+        IReadOnlyList<PrintPageItem> items,
+        CollageSettings settings,
+        MarginSpec pageMargin)
+    {
+        if (items.Count == 0) return CollageItemLayout.DefaultScalePercent;
+
+        double sheetW = Math.Max(20.0, settings.SheetWidthMm);
+        double sheetH = Math.Max(20.0, settings.SheetHeightMm);
+        var printableRect = new RectMm(0, 0, sheetW, sheetH).Inset(pageMargin);
+
+        var bases = new List<(double BaseW, double BaseH, int Copies)>(items.Count);
+        foreach (var item in items)
+        {
+            var (bw, bh) = LayoutCalculator.AspectFit(printableRect.Width, printableRect.Height, item.GetEffectiveAspectRatio());
+            bases.Add((bw, bh, Math.Max(1, item.Copies)));
+        }
+
+        double lo = CollageItemLayout.MinScalePercent;
+        double hi = CollageItemLayout.MaxScalePercent;
+        if (!CanPackAllOnOnePage(bases, lo, printableRect, settings.GapMm, settings.AutoRotate))
+        {
+            return lo;
+        }
+        if (CanPackAllOnOnePage(bases, hi, printableRect, settings.GapMm, settings.AutoRotate))
+        {
+            return hi;
+        }
+
+        double best = lo;
+        for (int iter = 0; iter < 18; iter++)
+        {
+            double mid = (lo + hi) * 0.5;
+            if (CanPackAllOnOnePage(bases, mid, printableRect, settings.GapMm, settings.AutoRotate))
+            {
+                best = mid;
+                lo = mid;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        double floored = Math.Floor(best * 10.0) / 10.0;
+        return Math.Clamp(floored, CollageItemLayout.MinScalePercent, CollageItemLayout.MaxScalePercent);
+    }
+
+    private static bool CanPackAllOnOnePage(
+        List<(double BaseW, double BaseH, int Copies)> bases,
+        double scalePct,
+        RectMm printableRect,
+        double gapMm,
+        bool autoRotate)
+    {
+        double factor = scalePct / 100.0;
+        var rects = new List<(double W, double H)>();
+        foreach (var (bw, bh, copies) in bases)
+        {
+            double w = Math.Max(1.0, bw * factor);
+            double h = Math.Max(1.0, bh * factor);
+            for (int c = 0; c < copies; c++)
+            {
+                rects.Add((w, h));
+            }
+        }
+        rects.Sort((a, b) => (b.W * b.H).CompareTo(a.W * a.H));
+
+        if (TryPackSingleBin(rects, printableRect, gapMm, allowRotate: false))
+        {
+            return true;
+        }
+        return autoRotate && TryPackSingleBin(rects, printableRect, gapMm, allowRotate: true);
+    }
+
+    private static bool TryPackSingleBin(
+        List<(double W, double H)> rects,
+        RectMm printableRect,
+        double gapMm,
+        bool allowRotate)
+    {
+        var bin = new MaxRectsBin(printableRect.X, printableRect.Y, printableRect.Width, printableRect.Height, gapMm, allowRotate);
+        foreach (var (w, h) in rects)
+        {
+            if (!bin.TryPlace(w, h, out _, out _))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     public static CollageLayoutResult Pack(
         IEnumerable<PrintPageItem> items,
@@ -206,100 +335,157 @@ public static class CollagePacker
         foreach (var item in items)
         {
             int copies = Math.Max(1, item.Copies);
-            var layout = LayoutCalculator.Calculate(item, hwMargin, activeMargin);
 
-            double tileW;
-            double tileH;
-            RectMm localImageRect;
+            // In Collage mode, sizing is derived strictly from the cropped/rotated image aspect ratio
+            // scaled inside the collage sheet container — completely independent of Individual mode's
+            // PaperSize preset and ItemLayoutSettings (scale, custom size, alignment, offset).
+            double croppedAspect = item.GetEffectiveAspectRatio();
+            var (fitBaseW, fitBaseH) = LayoutCalculator.AspectFit(printableRect.Width, printableRect.Height, croppedAspect);
+            double scalePct = Math.Clamp(
+                item.CollageLayout?.ScalePercent ?? CollageItemLayout.DefaultScalePercent,
+                CollageItemLayout.MinScalePercent,
+                CollageItemLayout.MaxScalePercent);
+
+            double tileW = Math.Max(1.0, fitBaseW * (scalePct / 100.0));
+            double tileH = Math.Max(1.0, fitBaseH * (scalePct / 100.0));
             double scaleFactor = 1.0;
 
-            CropRect effectiveSubCrop = layout.SourceCropSubRect.Clone();
-
-            if (settings.SizingSource == CollageSizingSource.ItemPaperFrame)
+            double fitScale = ComputeFitScale(tileW, tileH, printableRect.Width, printableRect.Height, settings.AutoRotate);
+            if (fitScale < 0.9999)
             {
-                tileW = layout.PaperRectMm.Width;
-                tileH = layout.PaperRectMm.Height;
-                localImageRect = layout.ImageDrawRectMm;
-
-                if (settings.AutoScaleFrameIfNeeded)
-                {
-                    scaleFactor = ComputeFitScale(tileW, tileH, printableRect.Width, printableRect.Height, settings.AutoRotate);
-                    if (scaleFactor < 0.9999)
-                    {
-                        tileW *= scaleFactor;
-                        tileH *= scaleFactor;
-                        localImageRect = new RectMm(
-                            localImageRect.X * scaleFactor,
-                            localImageRect.Y * scaleFactor,
-                            localImageRect.Width * scaleFactor,
-                            localImageRect.Height * scaleFactor);
-                    }
-                }
+                scaleFactor = fitScale;
+                tileW *= fitScale;
+                tileH *= fitScale;
             }
-            else
-            {
-                var draw = layout.ImageDrawRectMm;
-                // Clip only to the item's own physical paper bounds (NOT its per-sheet hardware dead zone,
-                // because in A4 Collage the item is placed inside the A4 sheet's printable area!).
-                var onPaper = draw.Intersect(layout.PaperRectMm);
-                var printed = onPaper.IsEmpty ? draw : onPaper;
 
-                // If the item extends past its own paper edges (e.g. Custom oversized or Offset),
-                // compose the visible sub-rectangle into SourceCropSubRect so Collage crops instead of squashing.
-                if (!draw.IsEmpty && !printed.IsEmpty &&
-                    (Math.Abs(printed.X - draw.X) > 0.05 ||
-                     Math.Abs(printed.Y - draw.Y) > 0.05 ||
-                     Math.Abs(printed.Width - draw.Width) > 0.05 ||
-                     Math.Abs(printed.Height - draw.Height) > 0.05))
-                {
-                    double fx = Math.Clamp((printed.X - draw.X) / draw.Width, 0.0, 0.99);
-                    double fy = Math.Clamp((printed.Y - draw.Y) / draw.Height, 0.0, 0.99);
-                    double fw = Math.Clamp(printed.Width / draw.Width, 0.01, 1.0 - fx);
-                    double fh = Math.Clamp(printed.Height / draw.Height, 0.01, 1.0 - fy);
-
-                    var baseCrop = effectiveSubCrop.Clamp(0.01);
-                    effectiveSubCrop = new CropRect
-                    {
-                        Left = baseCrop.Left + fx * baseCrop.Width,
-                        Top = baseCrop.Top + fy * baseCrop.Height,
-                        Width = fw * baseCrop.Width,
-                        Height = fh * baseCrop.Height
-                    }.Clamp(0.01);
-                }
-
-                tileW = Math.Max(1.0, printed.Width);
-                tileH = Math.Max(1.0, printed.Height);
-                localImageRect = new RectMm(0, 0, tileW, tileH);
-
-                double fitScale = ComputeFitScale(tileW, tileH, printableRect.Width, printableRect.Height, settings.AutoRotate);
-                if (fitScale < 0.9999)
-                {
-                    scaleFactor = fitScale;
-                    tileW *= fitScale;
-                    tileH *= fitScale;
-                    localImageRect = new RectMm(0, 0, tileW, tileH);
-                }
-            }
+            var localImageRect = new RectMm(0, 0, tileW, tileH);
+            var effectiveSubCrop = CropRect.Full();
 
             for (int c = 0; c < copies; c++)
             {
-                candidates.Add(new PackCandidate(item, tileW, tileH, localImageRect, effectiveSubCrop, scaleFactor));
+                string tileKey = $"{item.Id}#{c}";
+                candidates.Add(new PackCandidate(
+                    tileKey,
+                    item,
+                    tileW,
+                    tileH,
+                    localImageRect,
+                    effectiveSubCrop,
+                    scaleFactor,
+                    scalePct,
+                    fitBaseW,
+                    fitBaseH));
             }
         }
 
-        // First-fit-decreasing by area gives much tighter packing on A4 sheets.
-        candidates.Sort((a, b) => (b.TileW * b.TileH).CompareTo(a.TileW * a.TileH));
+        // Preserve queue order by default so resizing one tile doesn't randomly swap slots with siblings;
+        // only switch to AutoRotate or area-sorted First-Fit-Decreasing if doing so strictly saves pages.
+        var best = PackWithRotateSetting(
+            candidates, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: false);
 
-        // Try both natural-orientation-first and rotation-allowed packing; keep the one
-        // that uses fewer A4 pages (tie-breaking on fewer rotations for cleaner output).
-        if (settings.AutoRotate)
+        if (best.Pages.Count > 1)
         {
-            var noRot = PackWithRotateSetting(candidates, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: false);
-            var withRot = PackWithRotateSetting(candidates, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: true);
-            return noRot.Pages.Count <= withRot.Pages.Count ? noRot : withRot;
+            if (settings.AutoRotate)
+            {
+                var queueRot = PackWithRotateSetting(
+                    candidates, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: true);
+                if (queueRot.Pages.Count < best.Pages.Count)
+                {
+                    best = queueRot;
+                }
+            }
+
+            if (best.Pages.Count > 1)
+            {
+                var areaSorted = new List<PackCandidate>(candidates);
+                areaSorted.Sort((a, b) => (b.TileW * b.TileH).CompareTo(a.TileW * a.TileH));
+
+                var areaNoRot = PackWithRotateSetting(
+                    areaSorted, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: false);
+                if (areaNoRot.Pages.Count < best.Pages.Count)
+                {
+                    best = areaNoRot;
+                }
+
+                if (settings.AutoRotate && best.Pages.Count > 1)
+                {
+                    var areaRot = PackWithRotateSetting(
+                        areaSorted, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: true);
+                    if (areaRot.Pages.Count < best.Pages.Count)
+                    {
+                        best = areaRot;
+                    }
+                }
+            }
         }
 
-        return PackWithRotateSetting(candidates, sheetRect, printableRect, hwPrintableRect, settings, activeMargin, hwMargin, allowRotate: false);
+        return best;
+    }
+
+    /// <summary>
+    /// Computes the sheet-space top-left coordinates (mm) and effective rotation for an interactive
+    /// corner resize so the opposite corner stays anchored on the sheet (clamped to sheet bounds).
+    /// </summary>
+    public static (double XMm, double YMm, bool Rotated90) ComputeAnchoredResizePosition(
+        RectMm startDestRectMm,
+        bool startRotated90,
+        double newUnrotatedWidthMm,
+        double newUnrotatedHeightMm,
+        RectMm sheetRectMm,
+        CollageResizeHandle handle)
+    {
+        bool effectiveRot90 = startRotated90 &&
+                              newUnrotatedHeightMm <= sheetRectMm.Width + 0.05 &&
+                              newUnrotatedWidthMm <= sheetRectMm.Height + 0.05;
+
+        double newW = effectiveRot90 ? newUnrotatedHeightMm : newUnrotatedWidthMm;
+        double newH = effectiveRot90 ? newUnrotatedWidthMm : newUnrotatedHeightMm;
+
+        double x;
+        double y;
+        switch (handle)
+        {
+            case CollageResizeHandle.TopLeft: // NW dragged -> SE anchored
+                x = startDestRectMm.Right - newW;
+                y = startDestRectMm.Bottom - newH;
+                break;
+            case CollageResizeHandle.TopRight: // NE dragged -> SW anchored
+                x = startDestRectMm.X;
+                y = startDestRectMm.Bottom - newH;
+                break;
+            case CollageResizeHandle.BottomLeft: // SW dragged -> NE anchored
+                x = startDestRectMm.Right - newW;
+                y = startDestRectMm.Y;
+                break;
+            default: // BottomRight (SE dragged -> NW anchored)
+                x = startDestRectMm.X;
+                y = startDestRectMm.Y;
+                break;
+        }
+
+        double maxX = Math.Max(0.0, sheetRectMm.Width - newW);
+        double maxY = Math.Max(0.0, sheetRectMm.Height - newH);
+        x = Math.Clamp(x, 0.0, maxX);
+        y = Math.Clamp(y, 0.0, maxY);
+        return (Math.Round(x, 2), Math.Round(y, 2), effectiveRot90);
+    }
+
+    /// <summary>
+    /// Computes the effective print DPI for a placed collage tile, accounting for cropped source pixels,
+    /// any sub-crop, and 90° auto-rotation.
+    /// </summary>
+    public static int ComputePlacementEffectiveDpi(CollagePlacement placement)
+    {
+        if (placement.ImageRectMm.Width <= 0.5 || placement.ImageRectMm.Height <= 0.5) return 0;
+        var (effPxW, effPxH) = placement.Item.GetEffectiveSourcePixels();
+        var sub = placement.SourceCropSubRect.Clamp(0.01);
+        double srcW = effPxW * sub.Width;
+        double srcH = effPxH * sub.Height;
+        double placedPxW = placement.Rotated90 ? srcH : srcW;
+        double placedPxH = placement.Rotated90 ? srcW : srcH;
+        double dpiX = placedPxW * UnitConverter.MmPerInch / placement.ImageRectMm.Width;
+        double dpiY = placedPxH * UnitConverter.MmPerInch / placement.ImageRectMm.Height;
+        return (int)Math.Round(Math.Min(dpiX, dpiY));
     }
 
     private static CollageLayoutResult PackWithRotateSetting(
@@ -312,17 +498,31 @@ public static class CollagePacker
         MarginSpec printerUnprintableMargin,
         bool allowRotate)
     {
-        var result = new CollageLayoutResult();
-        var bins = new List<(CollagePage Page, MaxRectsBin Bin)>();
+        var bins = new List<MaxRectsBin>();
+        var pageBuckets = new SortedDictionary<int, List<CollagePlacement>>();
+
+        void AddToBucket(int pageIdx, CollagePlacement placement)
+        {
+            int safeIdx = Math.Max(0, pageIdx);
+            if (!pageBuckets.TryGetValue(safeIdx, out var list))
+            {
+                list = new List<CollagePlacement>();
+                pageBuckets[safeIdx] = list;
+            }
+            list.Add(placement);
+        }
 
         foreach (var cand in candidates)
         {
             bool placed = false;
-            foreach (var (page, bin) in bins)
+            for (int pageIdx = 0; pageIdx < bins.Count; pageIdx++)
             {
-                if (bin.TryPlace(cand.TileW, cand.TileH, out var dest, out bool rot90))
+                if (bins[pageIdx].TryPlace(cand.TileW, cand.TileH, out var dest, out bool rot90))
                 {
-                    page.Placements.Add(CreatePlacement(cand, dest, rot90, settings.SizingSource));
+                    var placement = CreatePlacement(
+                        cand, dest, rot90, sheetRect, settings.AutoRotate, settings.ManualOffsets,
+                        pageIdx, out int targetPageIdx);
+                    AddToBucket(targetPageIdx, placement);
                     placed = true;
                     break;
                 }
@@ -330,15 +530,7 @@ public static class CollagePacker
 
             if (!placed)
             {
-                var newPage = new CollagePage
-                {
-                    PageIndex = bins.Count,
-                    SheetRectMm = sheetRect,
-                    PrintableRectMm = printableRect,
-                    HardwarePrintableRectMm = hwPrintableRect,
-                    PageMargin = pageMargin.Clone(),
-                    PrinterMargin = printerUnprintableMargin.Clone()
-                };
+                int newPageIdx = bins.Count;
                 var newBin = new MaxRectsBin(
                     printableRect.X, printableRect.Y,
                     printableRect.Width, printableRect.Height,
@@ -346,7 +538,10 @@ public static class CollagePacker
 
                 if (newBin.TryPlace(cand.TileW, cand.TileH, out var dest, out bool rot90))
                 {
-                    newPage.Placements.Add(CreatePlacement(cand, dest, rot90, settings.SizingSource));
+                    var placement = CreatePlacement(
+                        cand, dest, rot90, sheetRect, settings.AutoRotate, settings.ManualOffsets,
+                        newPageIdx, out int targetPageIdx);
+                    AddToBucket(targetPageIdx, placement);
                 }
                 else
                 {
@@ -357,6 +552,7 @@ public static class CollagePacker
                     double s = forceRot ? sRot : sNormal;
 
                     var scaledCand = new PackCandidate(
+                        cand.TileKey,
                         cand.Item,
                         cand.TileW * s,
                         cand.TileH * s,
@@ -366,19 +562,42 @@ public static class CollagePacker
                             cand.LocalImageRect.Width * s,
                             cand.LocalImageRect.Height * s),
                         cand.SourceCropSubRect,
-                        cand.ScaleFactor * s);
+                        cand.ScaleFactor * s,
+                        cand.ScalePercent,
+                        cand.FitBaseWidthMm,
+                        cand.FitBaseHeightMm);
 
                     var forcedDest = new RectMm(
                         printableRect.X,
                         printableRect.Y,
                         forceRot ? scaledCand.TileH : scaledCand.TileW,
                         forceRot ? scaledCand.TileW : scaledCand.TileH);
-                    newPage.Placements.Add(CreatePlacement(scaledCand, forcedDest, forceRot, settings.SizingSource));
+                    var placement = CreatePlacement(
+                        scaledCand, forcedDest, forceRot, sheetRect, settings.AutoRotate, settings.ManualOffsets,
+                        newPageIdx, out int targetPageIdx);
+                    AddToBucket(targetPageIdx, placement);
                 }
 
-                bins.Add((newPage, newBin));
-                result.Pages.Add(newPage);
+                bins.Add(newBin);
             }
+        }
+
+        var result = new CollageLayoutResult();
+        int sequentialIdx = 0;
+        foreach (var kv in pageBuckets)
+        {
+            if (kv.Value.Count == 0) continue;
+            var page = new CollagePage
+            {
+                PageIndex = sequentialIdx++,
+                SheetRectMm = sheetRect,
+                PrintableRectMm = printableRect,
+                HardwarePrintableRectMm = hwPrintableRect,
+                PageMargin = pageMargin.Clone(),
+                PrinterMargin = printerUnprintableMargin.Clone()
+            };
+            page.Placements.AddRange(kv.Value);
+            result.Pages.Add(page);
         }
 
         return result;
@@ -388,10 +607,57 @@ public static class CollagePacker
         PackCandidate cand,
         RectMm dest,
         bool rotated90,
-        CollageSizingSource sizingSource)
+        RectMm sheetRect,
+        bool allowAutoRotate,
+        Dictionary<string, CollageTileOffset>? manualOffsets,
+        int autoPageIndex,
+        out int targetPageIndex)
     {
+        var autoDest = dest;
+        bool effectiveRot90 = rotated90;
+        bool hasManualOffset = false;
+        targetPageIndex = autoPageIndex;
+
+        if (manualOffsets is not null && manualOffsets.TryGetValue(cand.TileKey, out var manual))
+        {
+            if (manual.HasExplicitPosition)
+            {
+                if (manual.Rotated90.HasValue)
+                {
+                    bool wantRot = allowAutoRotate && manual.Rotated90.Value;
+                    effectiveRot90 = wantRot &&
+                                     cand.TileH <= sheetRect.Width + 0.05 &&
+                                     cand.TileW <= sheetRect.Height + 0.05;
+                }
+
+                double effW = effectiveRot90 ? cand.TileH : cand.TileW;
+                double effH = effectiveRot90 ? cand.TileW : cand.TileH;
+                double maxX = Math.Max(0.0, sheetRect.Width - effW);
+                double maxY = Math.Max(0.0, sheetRect.Height - effH);
+                double clampedX = Math.Clamp(manual.PositionXMm!.Value, 0.0, maxX);
+                double clampedY = Math.Clamp(manual.PositionYMm!.Value, 0.0, maxY);
+                dest = new RectMm(clampedX, clampedY, effW, effH);
+                if (manual.PageIndex.HasValue && manual.PageIndex.Value >= 0)
+                {
+                    targetPageIndex = manual.PageIndex.Value;
+                }
+                hasManualOffset = true;
+            }
+            else if (Math.Abs(manual.OffsetXMm) > 0.001 || Math.Abs(manual.OffsetYMm) > 0.001)
+            {
+                double maxX = Math.Max(0.0, sheetRect.Width - dest.Width);
+                double maxY = Math.Max(0.0, sheetRect.Height - dest.Height);
+                double clampedX = Math.Clamp(dest.X + manual.OffsetXMm, 0.0, maxX);
+                double clampedY = Math.Clamp(dest.Y + manual.OffsetYMm, 0.0, maxY);
+                double dx = clampedX - dest.X;
+                double dy = clampedY - dest.Y;
+                dest = new RectMm(clampedX, clampedY, dest.Width, dest.Height);
+                hasManualOffset = Math.Abs(dx) > 0.001 || Math.Abs(dy) > 0.001;
+            }
+        }
+
         RectMm imgRect;
-        if (!rotated90)
+        if (!effectiveRot90)
         {
             imgRect = new RectMm(
                 dest.X + cand.LocalImageRect.X,
@@ -412,13 +678,18 @@ public static class CollagePacker
 
         return new CollagePlacement
         {
+            TileKey = cand.TileKey,
             Item = cand.Item,
+            AutoDestRectMm = autoDest,
             DestRectMm = dest,
             ImageRectMm = imgRect,
             SourceCropSubRect = cand.SourceCropSubRect,
-            Rotated90 = rotated90,
+            Rotated90 = effectiveRot90,
             ScaleFactor = cand.ScaleFactor,
-            SizingSource = sizingSource
+            ScalePercent = cand.ScalePercent,
+            FitBaseWidthMm = cand.FitBaseWidthMm,
+            FitBaseHeightMm = cand.FitBaseHeightMm,
+            HasManualOffset = hasManualOffset
         };
     }
 

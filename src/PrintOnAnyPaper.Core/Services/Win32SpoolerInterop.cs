@@ -18,6 +18,7 @@ internal static class Win32SpoolerInterop
     public const int DM_PAPERSIZE = 0x00000002;
     public const int DM_PAPERLENGTH = 0x00000004;
     public const int DM_PAPERWIDTH = 0x00000008;
+    public const int DM_SCALE = 0x00000010;
     public const int DM_COPIES = 0x00000100;
     public const int DM_DEFAULTSOURCE = 0x00000200;
     public const int DM_PRINTQUALITY = 0x00000400;
@@ -65,6 +66,12 @@ internal static class Win32SpoolerInterop
         public string? pName;
         public SIZEL Size;
         public RECTL ImageableArea;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PRINTER_INFO_8
+    {
+        public IntPtr pDevMode;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -131,6 +138,14 @@ internal static class Win32SpoolerInterop
 
     [DllImport("winspool.drv", EntryPoint = "ClosePrinter", SetLastError = true)]
     public static extern bool ClosePrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.drv", EntryPoint = "GetPrinterW", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool GetPrinterW(
+        IntPtr hPrinter,
+        uint level,
+        IntPtr pPrinter,
+        uint cbBuf,
+        out uint pcbNeeded);
 
     [DllImport("winspool.drv", EntryPoint = "EnumFormsW", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool EnumFormsW(

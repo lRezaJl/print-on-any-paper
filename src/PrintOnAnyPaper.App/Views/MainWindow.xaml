@@ -47,7 +47,7 @@
                     </Border>
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock Text="PrintOnAnyPaper" FontSize="14.5" FontWeight="SemiBold"/>
-                        <TextBlock Text="Custom Paper &amp; A4 Collage Studio" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}"/>
+                        <TextBlock Text="Custom Paper &amp; Collage Studio" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}"/>
                     </StackPanel>
                 </StackPanel>
 
@@ -72,7 +72,7 @@
                                 <Path Data="{DynamicResource IconCollage}" Style="{StaticResource VectorIcon}"
                                       Width="13" Height="13" Margin="0,0,6,0"
                                       Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"/>
-                                <TextBlock Text="A4 Collage" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"/>
+                                <TextBlock Text="Collage" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"/>
                             </StackPanel>
                         </RadioButton>
                     </StackPanel>
@@ -212,8 +212,15 @@
                                                       Command="{Binding PlacementTarget.Tag.DuplicateItemCopiesCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                       CommandParameter="{Binding}"/>
                                             <MenuItem Header="Apply Layout to All"
+                                                      Visibility="{Binding PlacementTarget.Tag.IsIndividualMode, RelativeSource={RelativeSource AncestorType=ContextMenu}, Converter={StaticResource BoolToVis}}"
+                                                      ToolTip="Copy paper size, margins, and Single-mode layout from the selected item to every item in the queue"
                                                       Command="{Binding PlacementTarget.Tag.ApplyLayoutToAllCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
-                                            <MenuItem Header="Reset Adjustments"
+                                            <MenuItem Header="Apply Collage Scale to All"
+                                                      Visibility="{Binding PlacementTarget.Tag.IsCollageMode, RelativeSource={RelativeSource AncestorType=ContextMenu}, Converter={StaticResource BoolToVis}}"
+                                                      ToolTip="Apply the selected image's Collage Scale to every item in the queue (does not change Single-mode layout)"
+                                                      Command="{Binding PlacementTarget.Tag.ApplyCollageScaleToAllCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                            <MenuItem Header="Reset Color &amp; Tone"
+                                                      ToolTip="Reset shared brightness, contrast, and color mode for this image (does not reset crop or collage scale/position)"
                                                       Command="{Binding PlacementTarget.Tag.ResetAdjustmentsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                             <Separator Background="{DynamicResource BorderBrush}" Margin="4,3"/>
                                             <MenuItem Header="Remove from Queue"
@@ -223,6 +230,7 @@
                                     </Setter.Value>
                                 </Setter>
                                 <Setter Property="Tag" Value="{Binding DataContext, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                <EventSetter Event="MouseDoubleClick" Handler="QueueListItem_MouseDoubleClick"/>
                                 <Setter Property="Template">
                                     <Setter.Value>
                                         <ControlTemplate TargetType="ListBoxItem">
@@ -263,7 +271,7 @@
                                     <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}"
                                               Style="{StaticResource StudioCheckBox}"
                                               VerticalAlignment="Center" Margin="0,0,7,0"
-                                              ToolTip="Include in Selected / A4 Collage"/>
+                                              ToolTip="Include in Selected / Collage"/>
 
                                     <Border Grid.Column="1" Width="44" Height="44" CornerRadius="5"
                                             Background="#FFFFFF" BorderBrush="{DynamicResource BorderBrush}"
@@ -275,7 +283,10 @@
                                         <TextBlock Text="{Binding DisplayName}" FontSize="11.5" FontWeight="SemiBold"
                                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding DisplayName}"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
-                                            <TextBlock Text="{Binding PaperBadge}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}"/>
+                                            <TextBlock Text="{Binding PaperBadge}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}"
+                                                       Visibility="{Binding DataContext.IsIndividualMode, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVis}}"/>
+                                            <TextBlock Text="{Binding CollageScaleBadge}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}"
+                                                       Visibility="{Binding DataContext.IsCollageMode, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVis}}"/>
                                             <Border Background="{DynamicResource AccentBrush}" CornerRadius="4" Padding="4,0" Margin="6,0,0,0"
                                                     Visibility="{Binding CopiesBadge, Converter={StaticResource NullToVis}}">
                                                 <TextBlock Text="{Binding CopiesBadge}" FontSize="9.5" FontWeight="SemiBold" Foreground="White"/>
@@ -332,12 +343,23 @@
                                         Padding="4,3" MinHeight="25" FontSize="11" Margin="3,0,0,0" Command="{Binding ClearQueueCommand}"/>
                             </Grid>
                             <Button Style="{StaticResource StudioButton}" FontSize="11" Padding="6,4" MinHeight="27"
+                                    Visibility="{Binding IsIndividualMode, Converter={StaticResource BoolToVis}}"
                                     ToolTip="Copy paper size, margins, and layout from the selected item to every item in the queue"
                                     Command="{Binding ApplyLayoutToAllCommand}">
                                 <StackPanel Orientation="Horizontal">
                                     <Path Data="{DynamicResource IconCopy}" Style="{StaticResource VectorIcon}"
                                           Width="12" Height="12" Margin="0,0,5,0" Stroke="{DynamicResource TextSecondaryBrush}"/>
                                     <TextBlock Text="Apply Layout to All Items"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource StudioButton}" FontSize="11" Padding="6,4" MinHeight="27"
+                                    Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}"
+                                    ToolTip="Apply the selected image's Collage Scale to every item in the queue (does not change Single mode layout)"
+                                    Command="{Binding ApplyCollageScaleToAllCommand}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{DynamicResource IconCopy}" Style="{StaticResource VectorIcon}"
+                                          Width="12" Height="12" Margin="0,0,5,0" Stroke="{DynamicResource TextSecondaryBrush}"/>
+                                    <TextBlock Text="Apply Collage Scale to All"/>
                                 </StackPanel>
                             </Button>
                         </StackPanel>
@@ -352,6 +374,7 @@
             <Grid Grid.Column="2" Background="{DynamicResource CanvasBgBrush}">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="42"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -386,6 +409,41 @@
                                     <Path Data="{DynamicResource IconZoomFit}" Style="{StaticResource VectorIcon}"
                                           Width="11" Height="11" Margin="0,0,4,0" Stroke="{DynamicResource TextSecondaryBrush}"/>
                                     <TextBlock Text="Fit"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Rectangle Width="1" Height="20" Fill="{DynamicResource BorderBrush}" Margin="10,0"
+                                       Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}"/>
+
+                            <ToggleButton Style="{StaticResource StudioToggleButton}"
+                                          IsChecked="{Binding IsCollageMoveUnlocked, Mode=TwoWay}"
+                                          Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}"
+                                          MinHeight="25" Padding="9,2" Margin="0,0,5,0"
+                                          ToolTip="{Binding CollageLockTooltip}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Grid Width="12" Height="12" Margin="0,0,5,0">
+                                        <Path Data="{DynamicResource IconLock}" Style="{StaticResource VectorIcon}"
+                                              Width="12" Height="12"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              Visibility="{Binding IsCollageMoveUnlocked, Converter={StaticResource InvBoolToVis}}"/>
+                                        <Path Data="{DynamicResource IconUnlock}" Style="{StaticResource VectorIcon}"
+                                              Width="12" Height="12"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              Visibility="{Binding IsCollageMoveUnlocked, Converter={StaticResource BoolToVis}}"/>
+                                    </Grid>
+                                    <TextBlock Text="{Binding CollageLockLabel}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                                </StackPanel>
+                            </ToggleButton>
+
+                            <Button Style="{StaticResource SubtleButton}" Padding="7,2" MinHeight="25" FontSize="11"
+                                    Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}"
+                                    IsEnabled="{Binding HasManualCollageOffsets}"
+                                    ToolTip="Reset all collage tile positions back to automatic Auto-Fit"
+                                    Command="{Binding ResetCollagePositionsCommand}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{DynamicResource IconReset}" Style="{StaticResource VectorIcon}"
+                                          Width="11" Height="11" Margin="0,0,4,0" Stroke="{DynamicResource TextSecondaryBrush}"/>
+                                    <TextBlock Text="Reset Positions"/>
                                 </StackPanel>
                             </Button>
 
@@ -448,8 +506,31 @@
                     </Grid>
                 </Border>
 
+                <!-- Contextual Editing Single Image (opened from A4 Collage) Banner -->
+                <Border Grid.Row="1" Background="{DynamicResource AccentSoftBrush}"
+                        BorderBrush="{DynamicResource AccentBrush}" BorderThickness="0,0,0,1" Padding="12,6"
+                        Visibility="{Binding IsEditingItemFromCollage, Converter={StaticResource BoolToVis}}">
+                    <Grid>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{DynamicResource IconImage}" Style="{StaticResource VectorIcon}"
+                                  Width="13" Height="13" Margin="0,0,7,0" Stroke="{DynamicResource AccentBrush}"/>
+                            <TextBlock Text="{Binding EditingFromCollageBannerText}"
+                                       FontSize="11.5" FontWeight="SemiBold"/>
+                        </StackPanel>
+                        <Button Style="{StaticResource PrimaryButton}" MinHeight="24" Padding="11,2" FontSize="11"
+                                HorizontalAlignment="Right" Command="{Binding BackToCollageCommand}"
+                                ToolTip="Return to Collage sheet (Esc)">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{DynamicResource IconArrowLeft}" Style="{StaticResource VectorIcon}"
+                                      Width="12" Height="12" Margin="0,0,5,0" Stroke="White"/>
+                                <TextBlock Text="Back to Collage" Foreground="White" FontWeight="SemiBold"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </Border>
+
                 <!-- Contextual Crop Mode Banner -->
-                <Border Grid.Row="1" Background="{DynamicResource InfoBgBrush}"
+                <Border Grid.Row="2" Background="{DynamicResource InfoBgBrush}"
                         BorderBrush="{DynamicResource InfoBorderBrush}" BorderThickness="0,0,0,1" Padding="12,6"
                         Visibility="{Binding IsCropMode, Converter={StaticResource BoolToVis}}">
                     <Grid>
@@ -469,7 +550,7 @@
                 </Border>
 
                 <!-- Actionable Margin Clip Warning Banner -->
-                <Border Grid.Row="2" Background="{DynamicResource WarningBgBrush}"
+                <Border Grid.Row="3" Background="{DynamicResource WarningBgBrush}"
                         BorderBrush="{DynamicResource WarningBorderBrush}" BorderThickness="0,0,0,1" Padding="12,6"
                         Visibility="{Binding IsClippedByPrinterMargin, Converter={StaticResource BoolToVis}}">
                     <Grid>
@@ -495,7 +576,7 @@
                 </Border>
 
                 <!-- Canvas + Centered Empty State Overlay -->
-                <Grid Grid.Row="3">
+                <Grid Grid.Row="4">
                     <controls:PrintPreviewCanvas x:Name="PreviewCanvas"
                                                  WorkflowMode="{Binding WorkflowMode}"
                                                  Unit="{Binding Unit}"
@@ -508,6 +589,9 @@
                                                  ActiveImage="{Binding ActiveImage}"
                                                  ActiveCollagePage="{Binding ActiveCollagePage}"
                                                  CollageImageLookup="{Binding CollageImageLookup}"
+                                                 IsCollageMoveUnlocked="{Binding IsCollageMoveUnlocked}"
+                                                 SelectedCollageTileKey="{Binding SelectedCollageTileKey}"
+                                                 CollageOffsetLookup="{Binding CollageOffsetLookup}"
                                                  PreviewMouseWheel="PreviewCanvas_PreviewMouseWheel"/>
 
                     <!-- Individual Empty State Overlay -->
@@ -563,8 +647,8 @@
                                 <Path Data="{DynamicResource IconCollage}" Style="{StaticResource VectorIcon}"
                                       Width="22" Height="22" Stroke="{DynamicResource AccentBrush}"/>
                             </Border>
-                            <TextBlock Text="A4 Collage Ready" FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Add or check one or more images in the Queue to automatically pack them onto A4 sheets."
+                            <TextBlock Text="Collage Ready" FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                            <TextBlock Text="Add or check one or more images in the Queue to automatically pack them onto your selected collage sheet."
                                        FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}"
                                        TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,16"/>
                             <Button Style="{StaticResource PrimaryButton}" Command="{Binding AddImagesCommand}" HorizontalAlignment="Center">
@@ -579,7 +663,7 @@
                 </Grid>
 
                 <!-- Bottom Preflight Bar (Individual Mode) -->
-                <Border Grid.Row="4" Background="{DynamicResource SurfaceBrush}"
+                <Border Grid.Row="5" Background="{DynamicResource SurfaceBrush}"
                         BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="10,5"
                         Visibility="{Binding IsIndividualMode, Converter={StaticResource BoolToVis}}">
                     <Grid>
@@ -647,29 +731,94 @@
                     </Grid>
                 </Border>
 
-                <!-- A4 Collage Pagination Bar -->
-                <Border Grid.Row="4" Background="{DynamicResource SurfaceBrush}"
+                <!-- A4 Collage Pagination & Preflight Bar -->
+                <Border Grid.Row="5" Background="{DynamicResource SurfaceBrush}"
                         BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="10,6"
                         Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Button Style="{StaticResource StudioButton}" Padding="10,3" MinHeight="26" FontSize="11.5"
-                                Command="{Binding PrevCollagePageCommand}">
-                            <StackPanel Orientation="Horizontal">
-                                <Path Data="{DynamicResource IconChevronLeft}" Style="{StaticResource VectorIcon}"
-                                      Width="11" Height="11" Margin="0,0,4,0" Stroke="{DynamicResource TextPrimaryBrush}"/>
-                                <TextBlock Text="Prev"/>
-                            </StackPanel>
-                        </Button>
-                        <TextBlock Text="{Binding CollagePageLabel}" Margin="16,0" VerticalAlignment="Center" FontSize="11.5" FontWeight="SemiBold"/>
-                        <Button Style="{StaticResource StudioButton}" Padding="10,3" MinHeight="26" FontSize="11.5"
-                                Command="{Binding NextCollagePageCommand}">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="Next"/>
-                                <Path Data="{DynamicResource IconChevronRight}" Style="{StaticResource VectorIcon}"
-                                      Width="11" Height="11" Margin="4,0,0,0" Stroke="{DynamicResource TextPrimaryBrush}"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
+                            <Border Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                    BorderThickness="1" CornerRadius="5" Padding="7,2" Margin="0,0,6,0"
+                                    Visibility="{Binding PreflightImageText, Converter={StaticResource NullToVis}}">
+                                <TextBlock FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}">
+                                    <Run Text="Tile: " FontWeight="Medium"/><Run Text="{Binding PreflightImageText, Mode=OneWay}"/>
+                                </TextBlock>
+                            </Border>
+                            <Border CornerRadius="5" Padding="7,2" BorderThickness="1"
+                                    ToolTip="Effective print DPI of the selected image on the collage sheet"
+                                    Visibility="{Binding PreflightDpiText, Converter={StaticResource NullToVis}}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="{DynamicResource SurfaceAltBrush}"/>
+                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding PreflightDpiLevel}" Value="Good">
+                                                <Setter Property="Background" Value="{DynamicResource SuccessSoftBrush}"/>
+                                                <Setter Property="BorderBrush" Value="{DynamicResource SuccessBrush}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding PreflightDpiLevel}" Value="Medium">
+                                                <Setter Property="Background" Value="{DynamicResource WarningBgBrush}"/>
+                                                <Setter Property="BorderBrush" Value="{DynamicResource WarningBorderBrush}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding PreflightDpiLevel}" Value="Low">
+                                                <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}"/>
+                                                <Setter Property="BorderBrush" Value="{DynamicResource DangerBorderBrush}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock Text="{Binding PreflightDpiText}" FontSize="10.5" FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding PreflightDpiLevel}" Value="Good">
+                                                    <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding PreflightDpiLevel}" Value="Medium">
+                                                    <Setter Property="Foreground" Value="{DynamicResource WarningTextBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding PreflightDpiLevel}" Value="Low">
+                                                    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="8,0">
+                            <Button Style="{StaticResource StudioButton}" Padding="10,3" MinHeight="26" FontSize="11.5"
+                                    Command="{Binding PrevCollagePageCommand}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{DynamicResource IconChevronLeft}" Style="{StaticResource VectorIcon}"
+                                          Width="11" Height="11" Margin="0,0,4,0" Stroke="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Prev"/>
+                                </StackPanel>
+                            </Button>
+                            <TextBlock Text="{Binding CollagePageLabel}" Margin="16,0" VerticalAlignment="Center" FontSize="11.5" FontWeight="SemiBold"/>
+                            <Button Style="{StaticResource StudioButton}" Padding="10,3" MinHeight="26" FontSize="11.5"
+                                    Command="{Binding NextCollagePageCommand}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="Next"/>
+                                    <Path Data="{DynamicResource IconChevronRight}" Style="{StaticResource VectorIcon}"
+                                          Width="11" Height="11" Margin="4,0,0,0" Stroke="{DynamicResource TextPrimaryBrush}"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+
+                        <TextBlock Grid.Column="2" Text="Drag corners to scale · Double-click to edit · Free Move in toolbar"
+                                   FontSize="10" Foreground="{DynamicResource TextMutedBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
                 </Border>
             </Grid>
 
@@ -689,14 +838,14 @@
                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="10,8">
                         <Border Background="{DynamicResource SegmentBgBrush}" BorderBrush="{DynamicResource BorderBrush}"
                                 BorderThickness="1" CornerRadius="8" Padding="3">
-                            <UniformGrid Columns="3">
+                            <UniformGrid Columns="{Binding InspectorTabColumns}">
                                 <RadioButton Style="{StaticResource InspectorTabButton}"
                                              IsChecked="{Binding IsPageTabSelected, Mode=TwoWay}">
                                     <StackPanel Orientation="Horizontal">
                                         <Path Data="{DynamicResource IconPage}" Style="{StaticResource VectorIcon}"
                                               Width="12" Height="12" Margin="0,0,5,0"
                                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"/>
-                                        <TextBlock Text="Page" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"/>
+                                        <TextBlock Text="{Binding PageTabLabel}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"/>
                                         <Ellipse Width="6" Height="6" Fill="{DynamicResource WarningBorderBrush}"
                                                  Margin="5,0,0,0" VerticalAlignment="Center"
                                                  Visibility="{Binding IsMarginBelowPrinterPrintableArea, Converter={StaticResource BoolToVis}}"
@@ -704,7 +853,8 @@
                                     </StackPanel>
                                 </RadioButton>
                                 <RadioButton Style="{StaticResource InspectorTabButton}"
-                                             IsChecked="{Binding IsImageTabSelected, Mode=TwoWay}">
+                                             IsChecked="{Binding IsImageTabSelected, Mode=TwoWay}"
+                                             Visibility="{Binding IsIndividualMode, Converter={StaticResource BoolToVis}}">
                                     <StackPanel Orientation="Horizontal">
                                         <Path Data="{DynamicResource IconImage}" Style="{StaticResource VectorIcon}"
                                               Width="12" Height="12" Margin="0,0,5,0"
@@ -896,32 +1046,66 @@
                                     </StackPanel>
                                 </Border>
 
-                                <!-- A4 COLLAGE OPTIONS (A4 Collage Mode) -->
+                                <!-- COLLAGE OPTIONS (Collage Mode) -->
                                 <Border Style="{StaticResource CardBorder}" Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}">
                                     <StackPanel>
-                                        <TextBlock Text="A4 Collage Settings" Style="{StaticResource SectionTitle}"/>
-                                        <TextBlock Text="Item Sizing Source" Style="{StaticResource FieldLabel}"/>
-                                        <RadioButton Content="Actual Printed Image (after edits &amp; size)"
-                                                     IsChecked="{Binding CollageUseActualImage, Mode=TwoWay}"
-                                                     Style="{StaticResource StudioRadioButton}"/>
-                                        <RadioButton Content="Item Paper Frame (e.g. A6 card)"
-                                                     IsChecked="{Binding CollageUsePaperFrame, Mode=TwoWay}"
-                                                     Style="{StaticResource StudioRadioButton}"/>
-                                        <CheckBox Content="Auto-scale oversized frame to fit A4 printable area"
-                                                  IsChecked="{Binding CollageAutoScaleFrame, Mode=TwoWay}"
-                                                  Visibility="{Binding CollageUsePaperFrame, Converter={StaticResource BoolToVis}}"
-                                                  Style="{StaticResource StudioCheckBox}" Margin="22,2,0,6"/>
+                                        <TextBlock Text="Collage Settings" Style="{StaticResource SectionTitle}"/>
 
-                                        <Grid Margin="0,8,0,6">
+                                        <!-- Target Sheet Size Selector (Default & Custom Presets > A6) -->
+                                        <TextBlock Text="Target Sheet Size (Presets &gt; A6)" Style="{StaticResource FieldLabel}"/>
+                                        <Grid Margin="0,0,0,4">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="74"/>
                                                 <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding UnitSuffix, StringFormat='Gap between items ({0}):'}"
-                                                       Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                            <TextBox Grid.Column="1" Text="{Binding CollageGapMm, UpdateSourceTrigger=LostFocus}"
-                                                     Style="{StaticResource StudioTextBox}" beh:InputBehaviors.NumericStep="0.5"/>
+                                            <ComboBox Grid.Column="0"
+                                                      ItemsSource="{Binding CollageSheetPresets}"
+                                                      SelectedItem="{Binding SelectedCollageSheetPreset, Mode=TwoWay}"
+                                                      ToolTip="Choose any saved built-in or custom paper size larger than A6"/>
+                                            <Button Grid.Column="1" Style="{StaticResource StudioButton}"
+                                                    Width="28" Padding="0" Margin="4,0,0,0"
+                                                    ToolTip="Swap collage sheet Width &amp; Height (Portrait / Landscape)"
+                                                    Command="{Binding SwapCollageSheetOrientationCommand}">
+                                                <Path Data="{DynamicResource IconSwap}" Style="{StaticResource VectorIcon}"
+                                                      Width="13" Height="13" Stroke="{DynamicResource TextSecondaryBrush}"/>
+                                            </Button>
+                                        </Grid>
+                                        <TextBlock Text="{Binding CollageSheetActiveSummary}"
+                                                   FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"
+                                                   Margin="0,0,0,8"/>
+
+                                        <StackPanel Visibility="{Binding IsSelectedCollageSheetCustom, Converter={StaticResource BoolToVis}}" Margin="0,0,0,8">
+                                            <Button Style="{StaticResource StudioButton}"
+                                                    Command="{Binding RegisterWindowsFormCommand}"
+                                                    ToolTip="Register this custom collage sheet size as a Windows Printer Form">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <Path Data="{DynamicResource IconShield}" Style="{StaticResource VectorIcon}"
+                                                          Width="13" Height="13" Margin="0,0,6,0" Stroke="{DynamicResource AccentBrush}"/>
+                                                    <TextBlock Text="Register Windows Form (Admin UAC)"/>
+                                                </StackPanel>
+                                            </Button>
+                                            <TextBlock Text="{Binding FormStatusMessage}" FontSize="10.5" TextWrapping="Wrap" Margin="0,5,0,0"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       Visibility="{Binding FormStatusMessage, Converter={StaticResource NullToVis}}"/>
+                                        </StackPanel>
+
+                                        <Grid Margin="0,2,0,6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="8"/>
+                                                <ColumnDefinition Width="68"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="{Binding UnitSuffix, StringFormat='Gap between items ({0})'}" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Text="{Binding CollageGapMm, UpdateSourceTrigger=LostFocus}"
+                                                         Style="{StaticResource StudioTextBox}" beh:InputBehaviors.NumericStep="0.5"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="Unit" Style="{StaticResource FieldLabel}"/>
+                                                <ComboBox ItemsSource="{Binding MeasurementUnits}" SelectedItem="{Binding Unit, Mode=TwoWay}"
+                                                          ItemTemplate="{StaticResource ShortUnitComboItemTemplate}"
+                                                          ToolTip="Measurement unit"/>
+                                            </StackPanel>
                                         </Grid>
 
                                         <CheckBox Content="Show dashed Cut Lines" IsChecked="{Binding CollageShowCutLines, Mode=TwoWay}"
@@ -929,10 +1113,154 @@
                                         <CheckBox Content="Auto-Rotate 90° for tighter packing" IsChecked="{Binding CollageAutoRotate, Mode=TwoWay}"
                                                   Style="{StaticResource StudioCheckBox}"/>
 
+                                        <Button Style="{StaticResource StudioButton}" FontSize="11" Padding="8,4" MinHeight="26" Margin="0,8,0,0"
+                                                Command="{Binding FitAllCollageToOnePageCommand}"
+                                                ToolTip="Automatically adjust Collage Scale of checked images so they all pack onto 1 sheet">
+                                            <TextBlock Text="Fit All Checked Images on 1 Page"/>
+                                        </Button>
+
                                         <Border Background="{DynamicResource InfoBgBrush}" BorderBrush="{DynamicResource InfoBorderBrush}"
                                                 BorderThickness="1" CornerRadius="7" Padding="9,7" Margin="0,8,0,0">
-                                            <TextBlock Text="{Binding CollageSummaryText}" FontSize="11" TextWrapping="Wrap"/>
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding CollageSummaryText}" FontSize="11" TextWrapping="Wrap"/>
+                                                <TextBlock Text="Tip: Use Auto-Fit / Free Move &amp; Reset Positions in the preview toolbar to drag or nudge tiles. Double-click any image to edit shared crop or color."
+                                                           FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                            </StackPanel>
                                         </Border>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- SELECTED IMAGE IN COLLAGE (Independent Scale & Position) -->
+                                <Border Style="{StaticResource CardBorder}" Visibility="{Binding IsCollageMode, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel IsEnabled="{Binding HasSelectedItem}">
+                                        <Grid Margin="0,0,0,6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,6,0">
+                                                <TextBlock Text="Selected Image (Collage)" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                                <TextBlock Text="{Binding SelectedCollageItemName}" FontSize="10.5"
+                                                           Foreground="{DynamicResource TextMutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Style="{StaticResource StudioButton}"
+                                                    MinHeight="24" Padding="8,2" FontSize="10.5" VerticalAlignment="Center"
+                                                    ToolTip="Open this image in Single mode to edit shared crop, rotation, brightness, contrast, or color"
+                                                    Command="{Binding EditSelectedInSingleModeCommand}">
+                                                <TextBlock Text="Crop / Color"/>
+                                            </Button>
+                                        </Grid>
+
+                                        <!-- Excluded (Unchecked) Warning Banner -->
+                                        <Border Background="{DynamicResource WarningBgBrush}" BorderBrush="{DynamicResource WarningBorderBrush}"
+                                                BorderThickness="1" CornerRadius="6" Padding="8,6" Margin="0,0,0,8"
+                                                Visibility="{Binding IsSelectedItemExcludedFromCollage, Converter={StaticResource BoolToVis}}">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Unchecked in Queue — excluded from the collage sheet."
+                                                           FontSize="10.5" Foreground="{DynamicResource WarningTextBrush}"
+                                                           TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                <Button Grid.Column="1" Content="Include in Collage" Style="{StaticResource StudioButton}"
+                                                        MinHeight="22" Padding="8,2" FontSize="10.5" VerticalAlignment="Center"
+                                                        ToolTip="Check this image in the Queue to include it on the collage sheet"
+                                                        Command="{Binding IncludeSelectedInCollageCommand}"/>
+                                            </Grid>
+                                        </Border>
+
+                                        <!-- Collage Scale % Slider + Manual Input + Quick Chips -->
+                                        <Grid Margin="0,4,0,4">
+                                            <TextBlock Text="Scale in Container" Style="{StaticResource FieldLabel}" Margin="0" VerticalAlignment="Center"/>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                <Button Style="{StaticResource SubtleButton}" Padding="5,1" MinHeight="18" FontSize="10" Margin="0,0,6,0"
+                                                        Content="Reset" Visibility="{Binding IsCollageScaleModified, Converter={StaticResource BoolToVis}}"
+                                                        Command="{Binding ResetCollageItemScaleCommand}"/>
+                                                <TextBox Text="{Binding CollageItemScalePercent, Mode=TwoWay, UpdateSourceTrigger=LostFocus, StringFormat='{}{0:0.#}'}"
+                                                         Style="{StaticResource StudioTextBox}"
+                                                         Width="54" MinHeight="22" Padding="4,1" FontSize="11.5" FontWeight="SemiBold"
+                                                         TextAlignment="Right" VerticalContentAlignment="Center"
+                                                         beh:InputBehaviors.NumericStep="1"
+                                                         beh:InputBehaviors.SelectAllOnFocus="True"
+                                                         ToolTip="Scale % inside collage sheet container (5–100%)"/>
+                                                <TextBlock Text="%" FontSize="11.5" FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="3,0,0,0"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Slider Minimum="5" Maximum="100" Value="{Binding CollageItemScalePercent, Mode=TwoWay}"
+                                                beh:InputBehaviors.DoubleClickResetValue="50"
+                                                ToolTip="Drag to scale cropped image inside collage container (double-click resets to 50%)" Margin="0,0,0,6"/>
+
+                                        <WrapPanel Margin="0,0,0,8">
+                                            <Button Content="25%" Style="{StaticResource QuickMarginChip}"
+                                                    Command="{Binding SetCollageItemScalePresetCommand}" CommandParameter="25"/>
+                                            <Button Content="50%" Style="{StaticResource QuickMarginChip}"
+                                                    Command="{Binding SetCollageItemScalePresetCommand}" CommandParameter="50"/>
+                                            <Button Content="75%" Style="{StaticResource QuickMarginChip}"
+                                                    Command="{Binding SetCollageItemScalePresetCommand}" CommandParameter="75"/>
+                                            <Button Content="100%" Style="{StaticResource QuickMarginChip}"
+                                                    Command="{Binding SetCollageItemScalePresetCommand}" CommandParameter="100"/>
+                                        </WrapPanel>
+
+                                        <!-- Cropped Aspect-Locked Width & Height -->
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="8"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="{Binding UnitSuffix, StringFormat='Width ({0})'}" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Text="{Binding CollageItemWidthDisplay, UpdateSourceTrigger=LostFocus}"
+                                                         Style="{StaticResource StudioTextBox}" beh:InputBehaviors.NumericStep="1"
+                                                         ToolTip="Width in collage container (preserves cropped aspect ratio)"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="{Binding UnitSuffix, StringFormat='Height ({0})'}" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Text="{Binding CollageItemHeightDisplay, UpdateSourceTrigger=LostFocus}"
+                                                         Style="{StaticResource StudioTextBox}" beh:InputBehaviors.NumericStep="1"
+                                                         ToolTip="Height in collage container (preserves cropped aspect ratio)"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <!-- Independent Collage Tile Position (Offset X / Y) + Copies -->
+                                        <Grid Margin="0,0,0,4">
+                                            <TextBlock Text="Tile Position Offset" Style="{StaticResource FieldLabel}" Margin="0" VerticalAlignment="Center"/>
+                                            <Button Style="{StaticResource SubtleButton}" Padding="5,1" MinHeight="18" FontSize="10"
+                                                    HorizontalAlignment="Right" Content="Reset"
+                                                    Visibility="{Binding IsCollageTileOffsetModified, Converter={StaticResource BoolToVis}}"
+                                                    Command="{Binding ResetSelectedCollageTileOffsetCommand}"/>
+                                        </Grid>
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="8"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="{Binding UnitSuffix, StringFormat='Offset X ({0})'}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,2"/>
+                                                <TextBox Text="{Binding CollageItemOffsetXDisplay, UpdateSourceTrigger=LostFocus}"
+                                                         Style="{StaticResource StudioTextBox}" beh:InputBehaviors.NumericStep="1"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="{Binding UnitSuffix, StringFormat='Offset Y ({0})'}" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,2"/>
+                                                <TextBox Text="{Binding CollageItemOffsetYDisplay, UpdateSourceTrigger=LostFocus}"
+                                                         Style="{StaticResource StudioTextBox}" beh:InputBehaviors.NumericStep="1"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <Grid>
+                                            <TextBlock Text="Copies on Sheet" Style="{StaticResource FieldLabel}" Margin="0" VerticalAlignment="Center"/>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                <Button Content="−" Style="{StaticResource StepperButton}" Width="24" Height="26" Command="{Binding DecrementItemCopiesCommand}"/>
+                                                <TextBox Text="{Binding ItemCopies, UpdateSourceTrigger=LostFocus}"
+                                                         Style="{StaticResource StudioTextBox}" Width="40" MinHeight="26" Margin="2,0"
+                                                         TextAlignment="Center" Padding="2,2"
+                                                         beh:InputBehaviors.NumericStep="1" beh:InputBehaviors.IsIntegerOnly="True"/>
+                                                <Button Content="+" Style="{StaticResource StepperButton}" Width="24" Height="26" Command="{Binding IncrementItemCopiesCommand}"/>
+                                            </StackPanel>
+                                        </Grid>
                                     </StackPanel>
                                 </Border>
 
@@ -1063,15 +1391,22 @@
                                                 </StackPanel>
                                             </Grid>
 
-                                            <!-- Scale % Slider (scroll-safe + double-click resets to 100%) -->
-                                            <Grid Margin="0,0,0,2">
+                                            <!-- Scale % Slider + Manual Numeric Input (scroll-safe + double-click resets to 100%) -->
+                                            <Grid Margin="0,0,0,4">
                                                 <TextBlock Text="Scale" Style="{StaticResource FieldLabel}" Margin="0" VerticalAlignment="Center"/>
                                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                                    <Button Style="{StaticResource SubtleButton}" Padding="5,1" MinHeight="18" FontSize="10" Margin="0,0,4,0"
+                                                    <Button Style="{StaticResource SubtleButton}" Padding="5,1" MinHeight="18" FontSize="10" Margin="0,0,6,0"
                                                             Content="Reset" Visibility="{Binding IsScaleModified, Converter={StaticResource BoolToVis}}"
                                                             Command="{Binding ResetScaleCommand}"/>
-                                                    <TextBlock Text="{Binding ScalePercent, StringFormat='{}{0:0}%'}" FontSize="11.5" FontWeight="SemiBold"
-                                                               Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                                                    <TextBox Text="{Binding ScalePercent, Mode=TwoWay, UpdateSourceTrigger=LostFocus, StringFormat='{}{0:0.#}'}"
+                                                             Style="{StaticResource StudioTextBox}"
+                                                             Width="54" MinHeight="22" Padding="4,1" FontSize="11.5" FontWeight="SemiBold"
+                                                             TextAlignment="Right" VerticalContentAlignment="Center"
+                                                             beh:InputBehaviors.NumericStep="1"
+                                                             beh:InputBehaviors.SelectAllOnFocus="True"
+                                                             ToolTip="Type scale % (10–400) and press Enter, or use ↑/↓ arrows"/>
+                                                    <TextBlock Text="%" FontSize="11.5" FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="3,0,0,0"/>
                                                 </StackPanel>
                                             </Grid>
                                             <Slider Minimum="10" Maximum="400" Value="{Binding ScalePercent, Mode=TwoWay}"

@@ -85,7 +85,6 @@ public class PrintPipelineIntegrationTests
                 PrinterUnprintableMargin = MarginSpec.DefaultPrinter(),
                 CollageSettings = new CollageSettings
                 {
-                    SizingSource = CollageSizingSource.ActualPrintedImage,
                     GapMm = 0.0,
                     ShowCutLines = true,
                     AutoRotate = true
@@ -94,11 +93,37 @@ public class PrintPipelineIntegrationTests
             });
 
             Assert.True(collageLog.Succeeded, collageLog.ErrorMessage);
-            Assert.Equal(1, collageLog.TotalPagesPrinted); // 4 A6 printable cards fit on 1 A4 sheet!
+            Assert.Equal(1, collageLog.TotalPagesPrinted); // 4 images at default 50% collage scale fit on 1 A4 sheet!
             Assert.Contains("Live Print DC:", collageLog.FormatFull());
             Assert.True(File.Exists(collagePdf));
             AssertPdfHeader(collagePdf);
             AssertPdfMediaBoxMm(collagePdf, expectedWidthMm: 210.0, expectedHeightMm: 297.0, toleranceMm: 2.0);
+
+            // 3) 2-Image A5 Collage to PDF (non-A4 collage sheet size)
+            string a5CollagePdf = Path.Combine(tempDir, "collage_a5.pdf");
+            var a5Log = engine.Print(items.Take(2).ToList(), new PrintJobOptions
+            {
+                PrinterName = "Microsoft Print to PDF",
+                WorkflowMode = PrintWorkflowMode.A4Collage,
+                PrinterUnprintableMargin = MarginSpec.DefaultPrinter(),
+                CollageSettings = new CollageSettings
+                {
+                    SheetPresetId = "builtin-a5",
+                    SheetName = "A5",
+                    SheetWidthMm = 148.0,
+                    SheetHeightMm = 210.0,
+                    GapMm = 0.0,
+                    ShowCutLines = true,
+                    AutoRotate = true
+                },
+                PrintToFilePath = a5CollagePdf
+            });
+
+            Assert.True(a5Log.Succeeded, a5Log.ErrorMessage);
+            Assert.Contains("A5 Collage", a5Log.FormatFull());
+            Assert.True(File.Exists(a5CollagePdf));
+            AssertPdfHeader(a5CollagePdf);
+            AssertPdfMediaBoxMm(a5CollagePdf, expectedWidthMm: 148.0, expectedHeightMm: 210.0, toleranceMm: 2.0);
         }
         finally
         {

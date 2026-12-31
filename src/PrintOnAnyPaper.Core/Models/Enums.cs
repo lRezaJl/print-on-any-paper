@@ -56,12 +56,6 @@ public enum PrintScopeMode
     AllItems
 }
 
-public enum CollageSizingSource
-{
-    ActualPrintedImage,
-    ItemPaperFrame
-}
-
 public enum TrayFeedAlignment
 {
     TopCenter,

@@ -85,9 +85,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _statusMessage = "Ready. Add images or paste from clipboard (Ctrl+V).";
     private string _diagnosticsLogText = "No print job executed yet. Expand to inspect driver capabilities and DEVMODE traces.";
 
-    // A4 Collage
+    // Collage
+    private PaperSizeSpec? _selectedCollageSheetPreset;
     private CollageLayoutResult _collageResult = new();
     private int _collagePageIndex;
+    private bool _isCollageMoveUnlocked;
+    private string? _selectedCollageTileKey;
+    private bool _isEditingItemFromCollage;
+    private double _collageItemScalePercent = CollageItemLayout.DefaultScalePercent;
+    private double _collageItemWidthMm;
+    private double _collageItemHeightMm;
+    private CollageResizeSession? _activeResizeSession;
 
     public MainViewModel(AppSettings settings)
     {
@@ -144,6 +152,22 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         PrevCollagePageCommand = new RelayCommand(() => CollagePageIndex = Math.Max(0, CollagePageIndex - 1), () => CollagePageIndex > 0);
         NextCollagePageCommand = new RelayCommand(() => CollagePageIndex = Math.Min(Math.Max(0, CollagePageCount - 1), CollagePageIndex + 1), () => CollagePageIndex < CollagePageCount - 1);
+        ResetCollagePositionsCommand = new RelayCommand(ResetCollagePositions, () => HasManualCollageOffsets);
+        ResetSelectedCollageTileOffsetCommand = new RelayCommand(ResetSelectedCollageTileOffset, () => IsCollageTileOffsetModified);
+        ResetCollageItemScaleCommand = new RelayCommand(() => CollageItemScalePercent = CollageItemLayout.DefaultScalePercent, () => SelectedItem is not null);
+        SetCollageItemScalePresetCommand = new RelayCommand(p =>
+        {
+            if (p is string s && double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double pct))
+            {
+                CollageItemScalePercent = pct;
+            }
+        }, _ => SelectedItem is not null);
+        ApplyCollageScaleToAllCommand = new RelayCommand(ApplyCollageScaleToAll, () => SelectedItem is not null && QueueItems.Count > 1);
+        FitAllCollageToOnePageCommand = new RelayCommand(FitAllCollageToOnePage, () => QueueItems.Count > 0);
+        IncludeSelectedInCollageCommand = new RelayCommand(IncludeSelectedInCollage, () => IsSelectedItemExcludedFromCollage);
+        EditSelectedInSingleModeCommand = new RelayCommand(() => EnterSingleImageEdit(SelectedItem), () => SelectedItem is not null);
+        BackToCollageCommand = new RelayCommand(ReturnToCollage, () => IsEditingItemFromCollage);
+        SwapCollageSheetOrientationCommand = new RelayCommand(SwapCollageSheetOrientation);
 
         SelectInspectorTabCommand = new RelayCommand(p =>
         {
@@ -197,6 +221,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ObservableCollection<PrinterResolutionInfo> PrinterResolutions { get; } = new();
     public ObservableCollection<PaperSizeSpec> AllPresets { get; } = new();
     public ObservableCollection<PaperSizeSpec> FavoritePresets { get; } = new();
+    public ObservableCollection<PaperSizeSpec> CollageSheetPresets { get; } = new();
 
     public Array MeasurementUnits => Enum.GetValues(typeof(MeasurementUnit));
     public Array OrientationModes => Enum.GetValues(typeof(PaperOrientationMode));
@@ -239,6 +264,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ICommand CopyDiagnosticsCommand { get; }
     public ICommand PrevCollagePageCommand { get; }
     public ICommand NextCollagePageCommand { get; }
+    public ICommand ResetCollagePositionsCommand { get; }
+    public ICommand ResetSelectedCollageTileOffsetCommand { get; }
+    public ICommand ResetCollageItemScaleCommand { get; }
+    public ICommand SetCollageItemScalePresetCommand { get; }
+    public ICommand ApplyCollageScaleToAllCommand { get; }
+    public ICommand FitAllCollageToOnePageCommand { get; }
+    public ICommand IncludeSelectedInCollageCommand { get; }
+    public ICommand EditSelectedInSingleModeCommand { get; }
+    public ICommand BackToCollageCommand { get; }
+    public ICommand SwapCollageSheetOrientationCommand { get; }
     public ICommand SelectInspectorTabCommand { get; }
     public ICommand SwapPaperDimensionsCommand { get; }
     public ICommand IncrementGlobalCopiesCommand { get; }
@@ -257,6 +292,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         var vm = QueueItems.FirstOrDefault(q => q.Id == item.Id);
         return vm?.GetPreviewImage(GlobalColorMode == ColorRenderMode.Auto ? null : GlobalColorMode);
+    };
+
+    public Func<string, (double X, double Y)> CollageOffsetLookup => tileKey =>
+    {
+        var placement = FindCollagePlacement(tileKey);
+        if (placement is not null)
+        {
+            return (
+                Math.Round(placement.DestRectMm.X - placement.AutoDestRectMm.X, 2),
+                Math.Round(placement.DestRectMm.Y - placement.AutoDestRectMm.Y, 2));
+        }
+
+        return _settings.CollageSettings.ManualOffsets.TryGetValue(tileKey, out var off)
+            ? (off.OffsetXMm, off.OffsetYMm)
+            : (0.0, 0.0);
     };
 
     #region Properties
@@ -315,23 +365,97 @@ public sealed class MainViewModel : INotifyPropertyChanged
             if (_workflowMode != value)
             {
                 _workflowMode = value;
-                if (value == PrintWorkflowMode.A4Collage && IsCropMode)
+                if (value == PrintWorkflowMode.A4Collage)
                 {
-                    IsCropMode = false;
+                    if (_editDebounceTimer.IsEnabled) RefreshActivePreviewBitmap();
+                    if (IsCropMode) IsCropMode = false;
+                    _isEditingItemFromCollage = false;
+                    if (_selectedInspectorTab == 1)
+                    {
+                        SelectedInspectorTab = 0;
+                    }
+                    if (SelectedItem is null)
+                    {
+                        if (_selectedCollageTileKey is not null)
+                        {
+                            _selectedCollageTileKey = null;
+                            OnPropertyChanged(nameof(SelectedCollageTileKey));
+                        }
+                    }
+                    else
+                    {
+                        string expectedPrefix = $"{SelectedItem.Id}#";
+                        if (string.IsNullOrEmpty(_selectedCollageTileKey) ||
+                            !_selectedCollageTileKey.StartsWith(expectedPrefix, StringComparison.Ordinal))
+                        {
+                            _selectedCollageTileKey = $"{SelectedItem.Id}#0";
+                            OnPropertyChanged(nameof(SelectedCollageTileKey));
+                        }
+                    }
                 }
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(IsIndividualMode));
                 OnPropertyChanged(nameof(IsCollageMode));
+                OnPropertyChanged(nameof(PageTabLabel));
+                OnPropertyChanged(nameof(InspectorTabColumns));
+                OnPropertyChanged(nameof(IsEditingItemFromCollage));
+                OnPropertyChanged(nameof(EditingFromCollageBannerText));
                 OnPropertyChanged(nameof(IsClippedByPrinterMargin));
                 OnPropertyChanged(nameof(ClipWarningText));
                 OnPropertyChanged(nameof(ShowEmptyCanvasPrompt));
                 OnPropertyChanged(nameof(ShowEmptyCollagePrompt));
+                OnPropertyChanged(nameof(IsSelectedItemExcludedFromCollage));
                 OnPropertyChanged(nameof(IsNotFitToPrintable));
                 OnPropertyChanged(nameof(PrintButtonLabel));
+                OnPropertyChanged(nameof(HasManualCollageOffsets));
                 RecalculatePreview();
+                if (value == PrintWorkflowMode.A4Collage && SelectedItem is not null)
+                {
+                    if (FindCollagePlacement(_selectedCollageTileKey) is null)
+                    {
+                        var fallback = _collageResult.Pages
+                            .SelectMany(p => p.Placements)
+                            .FirstOrDefault(pl => string.Equals(pl.Item.Id, SelectedItem.Id, StringComparison.Ordinal));
+                        if (fallback is not null && !string.Equals(_selectedCollageTileKey, fallback.TileKey, StringComparison.Ordinal))
+                        {
+                            _selectedCollageTileKey = fallback.TileKey;
+                            OnPropertyChanged(nameof(SelectedCollageTileKey));
+                            OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+                            OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+                            OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+                            OnPropertyChanged(nameof(PreflightImageText));
+                            OnPropertyChanged(nameof(PreflightDpiText));
+                            OnPropertyChanged(nameof(PreflightDpiLevel));
+                        }
+                    }
+                    JumpToCollagePageContaining(_selectedCollageTileKey, SelectedItem.Id);
+                }
+                RelayCommand.RaiseCanExecuteChanged();
             }
         }
     }
+
+    public string PageTabLabel => IsCollageMode ? "Collage Sheet" : "Page";
+    public int InspectorTabColumns => IsCollageMode ? 2 : 3;
+
+    public bool IsEditingItemFromCollage
+    {
+        get => _isEditingItemFromCollage && IsIndividualMode;
+        private set
+        {
+            if (_isEditingItemFromCollage != value)
+            {
+                _isEditingItemFromCollage = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(EditingFromCollageBannerText));
+                RelayCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public string EditingFromCollageBannerText => SelectedItem is not null
+        ? $"Editing \"{SelectedItem.DisplayName}\" — crop, rotation, flip & color edits update your {CollageSheetDisplayName} collage"
+        : "Editing single image";
 
     public bool IsIndividualMode
     {
@@ -357,6 +481,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         set
         {
             int clamped = Math.Clamp(value, 0, 2);
+            if (clamped == 1 && IsCollageMode) clamped = 0;
             if (_selectedInspectorTab != clamped)
             {
                 _selectedInspectorTab = clamped;
@@ -458,7 +583,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 _globalColorMode = value;
                 OnPropertyChanged();
+                foreach (var q in QueueItems)
+                {
+                    q.InvalidatePreviewCache();
+                }
                 RefreshActivePreviewBitmap();
+                if (SelectedItem is null)
+                {
+                    RenderVersion++;
+                }
             }
         }
     }
@@ -487,7 +620,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(HasSelectedItem));
                 OnPropertyChanged(nameof(ShowEmptyCanvasPrompt));
+                OnPropertyChanged(nameof(IsSelectedItemExcludedFromCollage));
                 OnPropertyChanged(nameof(IsNotFitToPrintable));
+                OnPropertyChanged(nameof(EditingFromCollageBannerText));
+                if (IsCollageMode)
+                {
+                    if (value is not null)
+                    {
+                        _selectedCollageTileKey = $"{value.Id}#0";
+                        OnPropertyChanged(nameof(SelectedCollageTileKey));
+                        JumpToCollagePageContaining(_selectedCollageTileKey, value.Id);
+                    }
+                    else if (_selectedCollageTileKey is not null)
+                    {
+                        _selectedCollageTileKey = null;
+                        OnPropertyChanged(nameof(SelectedCollageTileKey));
+                    }
+                }
                 SyncInspectorFromSelectedItem();
                 RefreshActivePreviewBitmap();
                 RecalculatePreview();
@@ -729,7 +878,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         get => _scalePercent;
         set
         {
-            double v = Math.Clamp(value, 10, 400);
+            double v = Math.Round(Math.Clamp(value, 10, 400), 1);
             _scalePercent = v;
             OnPropertyChanged();
             OnPropertyChanged(nameof(IsScaleModified));
@@ -963,53 +1112,155 @@ public sealed class MainViewModel : INotifyPropertyChanged
         get
         {
             if (IsPrinting) return "Printing...";
-            if (IsCollageMode && CollagePageCount > 0) return $"Print ({CollagePageCount}p)";
+            if (IsCollageMode && CollagePageCount > 0) return $"Print {CollageSheetShortName} ({CollagePageCount}p)";
+            if (IsCollageMode) return $"Print {CollageSheetShortName}";
             return "Print";
         }
     }
 
     // Collage Options
-    public bool CollageUseActualImage
+    public PaperSizeSpec? SelectedCollageSheetPreset
     {
-        get => _settings.CollageSettings.SizingSource == CollageSizingSource.ActualPrintedImage;
+        get => _selectedCollageSheetPreset;
         set
         {
-            if (value)
+            if (_selectedCollageSheetPreset != value)
             {
-                _settings.CollageSettings.SizingSource = CollageSizingSource.ActualPrintedImage;
-                SaveSettings();
+                _selectedCollageSheetPreset = value;
                 OnPropertyChanged();
-                OnPropertyChanged(nameof(CollageUsePaperFrame));
-                RecalculatePreview();
+                if (!_suppressUpdates && value is not null)
+                {
+                    ApplyCollageSheetPreset(value);
+                }
             }
         }
     }
 
-    public bool CollageUsePaperFrame
-    {
-        get => _settings.CollageSettings.SizingSource == CollageSizingSource.ItemPaperFrame;
-        set
-        {
-            if (value)
-            {
-                _settings.CollageSettings.SizingSource = CollageSizingSource.ItemPaperFrame;
-                SaveSettings();
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(CollageUseActualImage));
-                RecalculatePreview();
-            }
-        }
-    }
+    public string CollageSheetDisplayName => _settings.CollageSettings.DisplaySheetName;
+    private string CollageSheetShortName => CollageSheetDisplayName.Length <= 12 ? CollageSheetDisplayName : "Collage";
+    public string CollageSheetOrientationLabel =>
+        _settings.CollageSettings.SheetWidthMm > _settings.CollageSettings.SheetHeightMm ? "Landscape" : "Portrait";
+    public string CollageSheetDimensionsText =>
+        $"{UnitConverter.Format(_settings.CollageSettings.SheetWidthMm, Unit)} × {UnitConverter.Format(_settings.CollageSettings.SheetHeightMm, Unit)}";
+    public string CollageSheetActiveSummary => $"{CollageSheetDimensionsText} · {CollageSheetOrientationLabel}";
+    public bool IsSelectedCollageSheetCustom => _selectedCollageSheetPreset is not null && !_selectedCollageSheetPreset.IsBuiltIn;
+    public string SelectedCollageItemName => SelectedItem?.DisplayName ?? "No image selected";
 
-    public bool CollageAutoScaleFrame
+    public bool IsSelectedItemExcludedFromCollage =>
+        IsCollageMode &&
+        SelectedItem is not null &&
+        !SelectedItem.IsSelected &&
+        QueueItems.Any(q => q.IsSelected);
+
+    private string? ActiveCollageTileKey =>
+        !string.IsNullOrEmpty(_selectedCollageTileKey)
+            ? _selectedCollageTileKey
+            : (SelectedItem is not null ? $"{SelectedItem.Id}#0" : null);
+
+    public bool IsCollageScaleModified =>
+        SelectedItem is not null &&
+        Math.Abs(_collageItemScalePercent - CollageItemLayout.DefaultScalePercent) > 0.4;
+
+    public double CollageItemScalePercent
     {
-        get => _settings.CollageSettings.AutoScaleFrameIfNeeded;
+        get => _collageItemScalePercent;
         set
         {
-            _settings.CollageSettings.AutoScaleFrameIfNeeded = value;
-            SaveSettings();
+            double v = Math.Round(Math.Clamp(value, CollageItemLayout.MinScalePercent, CollageItemLayout.MaxScalePercent), 1);
+            _collageItemScalePercent = v;
             OnPropertyChanged();
-            RecalculatePreview();
+            OnPropertyChanged(nameof(IsCollageScaleModified));
+            if (!_suppressUpdates && SelectedItem is not null)
+            {
+                SelectedItem.Model.CollageLayout.ScalePercent = v;
+                SelectedItem.NotifyMetadataChanged();
+                RecalculatePreview();
+            }
+        }
+    }
+
+    public double CollageItemWidthDisplay
+    {
+        get => UnitConverter.RoundForUnit(_collageItemWidthMm, Unit);
+        set
+        {
+            if (_suppressUpdates || SelectedItem is null) return;
+            double mm = Math.Max(1.0, UnitConverter.ToMm(value, Unit));
+            var (baseW, _) = CollagePacker.GetContainerFitBase(SelectedItem.Model, _settings.CollageSettings, BuildPageMargin());
+            if (baseW > 0.01)
+            {
+                CollageItemScalePercent = (mm / baseW) * 100.0;
+            }
+        }
+    }
+
+    public double CollageItemHeightDisplay
+    {
+        get => UnitConverter.RoundForUnit(_collageItemHeightMm, Unit);
+        set
+        {
+            if (_suppressUpdates || SelectedItem is null) return;
+            double mm = Math.Max(1.0, UnitConverter.ToMm(value, Unit));
+            var (_, baseH) = CollagePacker.GetContainerFitBase(SelectedItem.Model, _settings.CollageSettings, BuildPageMargin());
+            if (baseH > 0.01)
+            {
+                CollageItemScalePercent = (mm / baseH) * 100.0;
+            }
+        }
+    }
+
+    public double CollageItemOffsetXDisplay
+    {
+        get
+        {
+            string? key = ActiveCollageTileKey;
+            if (string.IsNullOrEmpty(key)) return 0.0;
+            return UnitConverter.RoundForUnit(CollageOffsetLookup(key).X, Unit);
+        }
+        set
+        {
+            if (_suppressUpdates) return;
+            string? key = ActiveCollageTileKey;
+            if (string.IsNullOrEmpty(key)) return;
+            if (!IsCollageMoveUnlocked) IsCollageMoveUnlocked = true;
+            var cur = CollageOffsetLookup(key);
+            double xMm = Math.Round(UnitConverter.ToMm(value, Unit), 1);
+            OnCollageTileDragged(key, xMm, cur.Y);
+        }
+    }
+
+    public double CollageItemOffsetYDisplay
+    {
+        get
+        {
+            string? key = ActiveCollageTileKey;
+            if (string.IsNullOrEmpty(key)) return 0.0;
+            return UnitConverter.RoundForUnit(CollageOffsetLookup(key).Y, Unit);
+        }
+        set
+        {
+            if (_suppressUpdates) return;
+            string? key = ActiveCollageTileKey;
+            if (string.IsNullOrEmpty(key)) return;
+            if (!IsCollageMoveUnlocked) IsCollageMoveUnlocked = true;
+            var cur = CollageOffsetLookup(key);
+            double yMm = Math.Round(UnitConverter.ToMm(value, Unit), 1);
+            OnCollageTileDragged(key, cur.X, yMm);
+        }
+    }
+
+    public bool IsCollageTileOffsetModified
+    {
+        get
+        {
+            string? key = ActiveCollageTileKey;
+            if (string.IsNullOrEmpty(key)) return false;
+            if (_settings.CollageSettings.ManualOffsets.TryGetValue(key, out var off) && off.IsNonZero)
+            {
+                return true;
+            }
+            var cur = CollageOffsetLookup(key);
+            return Math.Abs(cur.X) > 0.05 || Math.Abs(cur.Y) > 0.05;
         }
     }
 
@@ -1049,6 +1300,55 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    public bool IsCollageMoveUnlocked
+    {
+        get => _isCollageMoveUnlocked;
+        set
+        {
+            if (_isCollageMoveUnlocked != value)
+            {
+                _isCollageMoveUnlocked = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CollageLockLabel));
+                OnPropertyChanged(nameof(CollageLockTooltip));
+                StatusMessage = value
+                    ? $"Free positioning unlocked — drag images on the {CollageSheetDisplayName} sheet (or use arrow keys) to adjust placement."
+                    : "Auto-Fit positioning locked. Double-click any image to edit it individually.";
+                RenderVersion++;
+            }
+        }
+    }
+
+    public string CollageLockLabel => IsCollageMoveUnlocked ? "Free Move" : "Auto-Fit";
+
+    public string CollageLockTooltip => IsCollageMoveUnlocked
+        ? $"Free Move unlocked — drag images on the {CollageSheetDisplayName} sheet. Click to lock."
+        : $"Auto-Fit locked — click to unlock and manually reposition images on the {CollageSheetDisplayName} sheet.";
+
+    public bool HasManualCollageOffsets =>
+        _settings.CollageSettings.ManualOffsets.Values.Any(o => o.IsNonZero);
+
+    public string? SelectedCollageTileKey
+    {
+        get => _selectedCollageTileKey;
+        set
+        {
+            if (!string.Equals(_selectedCollageTileKey, value, StringComparison.Ordinal))
+            {
+                _selectedCollageTileKey = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+                OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+                OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+                OnPropertyChanged(nameof(PreflightImageText));
+                OnPropertyChanged(nameof(PreflightDpiText));
+                OnPropertyChanged(nameof(PreflightDpiLevel));
+                RelayCommand.RaiseCanExecuteChanged();
+                RenderVersion++;
+            }
+        }
+    }
+
     public int CollagePageIndex
     {
         get => _collagePageIndex;
@@ -1070,9 +1370,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         : null;
 
     public string CollageSummaryText => _collageResult.TotalItemsPlaced == 0
-        ? "Select images to build an A4 Collage."
-        : $"Packed {_collageResult.TotalItemsPlaced} item(s) onto {_collageResult.Pages.Count} A4 page(s)" +
-          (_collageResult.AnyItemAutoScaled ? " (auto-scaled oversized frame)." : ".");
+        ? $"Select images to build a {CollageSheetDisplayName} collage."
+        : $"Packed {_collageResult.TotalItemsPlaced} item(s) onto {_collageResult.Pages.Count} {CollageSheetDisplayName} page(s).";
 
     public string CollagePageLabel => CollagePageCount == 0
         ? "Page 0 of 0"
@@ -1112,7 +1411,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (WorkflowMode == PrintWorkflowMode.A4Collage)
             {
-                return $"A4 ({UnitConverter.Format(210, Unit)} × {UnitConverter.Format(297, Unit)}) • {CollageSummaryText}";
+                return $"{CollageSheetDisplayName} ({CollageSheetDimensionsText} · {CollageSheetOrientationLabel}) • {CollageSummaryText}";
             }
             if (_activeLayout is null) return "No image selected";
 
@@ -1148,7 +1447,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         get
         {
             if (IsCollageMode)
-                return $"A4 · {UnitConverter.Format(210, Unit)} × {UnitConverter.Format(297, Unit)}";
+                return $"{CollageSheetDisplayName} · {CollageSheetDimensionsText} · {CollageSheetOrientationLabel}";
             if (_activeLayout is null) return string.Empty;
             string orient = _activeLayout.IsLandscapePaper ? "Landscape" : "Portrait";
             return $"{UnitConverter.Format(_activeLayout.PaperRectMm.Width, Unit)} × {UnitConverter.Format(_activeLayout.PaperRectMm.Height, Unit)} · {orient}";
@@ -1159,14 +1458,25 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         get
         {
-            if (IsCollageMode || SelectedItem is null || _activeLayout is null) return string.Empty;
+            if (IsCollageMode)
+            {
+                var placement = FindSelectedCollagePlacement();
+                if (placement is null) return string.Empty;
+                return $"{UnitConverter.Format(placement.ImageRectMm.Width, Unit)} × {UnitConverter.Format(placement.ImageRectMm.Height, Unit)}";
+            }
+            if (SelectedItem is null || _activeLayout is null) return string.Empty;
             return $"{UnitConverter.Format(_activeLayout.ImageDrawRectMm.Width, Unit)} × {UnitConverter.Format(_activeLayout.ImageDrawRectMm.Height, Unit)}";
         }
     }
 
     private int ComputeEffectiveDpi()
     {
-        if (IsCollageMode || SelectedItem is null || _activeLayout is null) return 0;
+        if (IsCollageMode)
+        {
+            var placement = FindSelectedCollagePlacement();
+            return placement is not null ? CollagePacker.ComputePlacementEffectiveDpi(placement) : 0;
+        }
+        if (SelectedItem is null || _activeLayout is null) return 0;
         if (_activeLayout.ImageDrawRectMm.Width <= 0.5 || _activeLayout.ImageDrawRectMm.Height <= 0.5) return 0;
         var (effPxW, effPxH) = SelectedItem.Model.GetEffectiveSourcePixels();
         var sub = _activeLayout.SourceCropSubRect.Clamp(0.01);
@@ -1204,7 +1514,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
             if (WorkflowMode == PrintWorkflowMode.A4Collage)
             {
-                return "Preview dead-zone warning: dimmed edges on this A4 collage enter the printer's unprintable area. Increase Margin (or click Match Printer) to keep all tiles inside printable bounds.";
+                return $"Preview dead-zone warning: dimmed edges on this {CollageSheetDisplayName} collage enter the printer's unprintable area. Increase Margin (or click Match Printer) to keep all tiles inside printable bounds.";
             }
 
             return IsMarginBelowPrinterPrintableArea
@@ -1334,6 +1644,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         vm.PropertyChanged -= OnQueueItemPropertyChanged;
         QueueItems.RemoveAt(idx);
+        PruneManualCollageOffsets(vm.Id);
         if (SelectedItem == vm)
         {
             SelectedItem = QueueItems.Count > 0
@@ -1357,9 +1668,585 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         foreach (var q in QueueItems) q.PropertyChanged -= OnQueueItemPropertyChanged;
         QueueItems.Clear();
+        _settings.CollageSettings.ManualOffsets.Clear();
+        _selectedCollageTileKey = null;
+        OnPropertyChanged(nameof(SelectedCollageTileKey));
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
         SelectedItem = null;
         StatusMessage = "Queue cleared.";
         RecalculatePreview();
+    }
+
+    private void PruneManualCollageOffsets(string itemId)
+    {
+        string prefix = itemId + "#";
+        var stale = _settings.CollageSettings.ManualOffsets.Keys
+            .Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
+            .ToList();
+        foreach (var k in stale)
+        {
+            _settings.CollageSettings.ManualOffsets.Remove(k);
+        }
+        if (_selectedCollageTileKey is not null && _selectedCollageTileKey.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            _selectedCollageTileKey = null;
+            OnPropertyChanged(nameof(SelectedCollageTileKey));
+        }
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+    }
+
+    public void OnCollageTileSelected(string tileKey, PrintPageItem item)
+    {
+        SelectedCollageTileKey = tileKey;
+        var vm = QueueItems.FirstOrDefault(q => q.Id == item.Id);
+        if (vm is not null && SelectedItem != vm)
+        {
+            SelectedItem = vm;
+            // Preserve the exact clicked copy tile key (e.g. copy #1 instead of #0)
+            SelectedCollageTileKey = tileKey;
+        }
+    }
+
+    public void OnCollageTileMovedToPosition(string tileKey, double targetPosXMm, double targetPosYMm)
+    {
+        if (!IsCollageMoveUnlocked || string.IsNullOrEmpty(tileKey)) return;
+
+        var found = FindCollagePlacementWithPage(tileKey);
+        if (found is null) return;
+        var (placement, pageIdx) = found.Value;
+
+        double maxX = Math.Max(0.0, _settings.CollageSettings.SheetWidthMm - placement.DestRectMm.Width);
+        double maxY = Math.Max(0.0, _settings.CollageSettings.SheetHeightMm - placement.DestRectMm.Height);
+        double posX = Math.Round(Math.Clamp(targetPosXMm, 0.0, maxX), 1);
+        double posY = Math.Round(Math.Clamp(targetPosYMm, 0.0, maxY), 1);
+
+        _settings.CollageSettings.ManualOffsets[tileKey] = new CollageTileOffset
+        {
+            OffsetXMm = Math.Round(posX - placement.AutoDestRectMm.X, 1),
+            OffsetYMm = Math.Round(posY - placement.AutoDestRectMm.Y, 1),
+            PositionXMm = posX,
+            PositionYMm = posY,
+            PageIndex = pageIdx,
+            Rotated90 = placement.Rotated90
+        };
+
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+        OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+        OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+        RecalculatePreview();
+        RelayCommand.RaiseCanExecuteChanged();
+    }
+
+    public void OnCollageTileDragged(string tileKey, double offsetXMm, double offsetYMm)
+    {
+        if (!IsCollageMoveUnlocked || string.IsNullOrEmpty(tileKey)) return;
+
+        var found = FindCollagePlacementWithPage(tileKey);
+        if (found is not null)
+        {
+            var (placement, pageIdx) = found.Value;
+            double oxRaw = Math.Round(offsetXMm, 1);
+            double oyRaw = Math.Round(offsetYMm, 1);
+            if (Math.Abs(oxRaw) < 0.05 && Math.Abs(oyRaw) < 0.05)
+            {
+                _settings.CollageSettings.ManualOffsets.Remove(tileKey);
+            }
+            else
+            {
+                double maxX = Math.Max(0.0, _settings.CollageSettings.SheetWidthMm - placement.DestRectMm.Width);
+                double maxY = Math.Max(0.0, _settings.CollageSettings.SheetHeightMm - placement.DestRectMm.Height);
+                double posX = Math.Round(Math.Clamp(placement.AutoDestRectMm.X + oxRaw, 0.0, maxX), 1);
+                double posY = Math.Round(Math.Clamp(placement.AutoDestRectMm.Y + oyRaw, 0.0, maxY), 1);
+                _settings.CollageSettings.ManualOffsets[tileKey] = new CollageTileOffset
+                {
+                    OffsetXMm = Math.Round(posX - placement.AutoDestRectMm.X, 1),
+                    OffsetYMm = Math.Round(posY - placement.AutoDestRectMm.Y, 1),
+                    PositionXMm = posX,
+                    PositionYMm = posY,
+                    PageIndex = pageIdx,
+                    Rotated90 = placement.Rotated90
+                };
+            }
+        }
+        else
+        {
+            double ox = Math.Round(offsetXMm, 1);
+            double oy = Math.Round(offsetYMm, 1);
+            if (Math.Abs(ox) < 0.05 && Math.Abs(oy) < 0.05)
+            {
+                _settings.CollageSettings.ManualOffsets.Remove(tileKey);
+            }
+            else
+            {
+                _settings.CollageSettings.ManualOffsets[tileKey] = new CollageTileOffset
+                {
+                    OffsetXMm = ox,
+                    OffsetYMm = oy
+                };
+            }
+        }
+
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+        OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+        OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+        RecalculatePreview();
+        RelayCommand.RaiseCanExecuteChanged();
+    }
+
+    public void OnCollageTileResizeStarted(string tileKey, CollageResizeHandle handle)
+    {
+        if (string.IsNullOrEmpty(tileKey)) return;
+        var found = FindCollagePlacementWithPage(tileKey);
+        if (found is null)
+        {
+            _activeResizeSession = null;
+            return;
+        }
+
+        var (placement, pageIdx) = found.Value;
+        _activeResizeSession = new CollageResizeSession(
+            tileKey,
+            placement.Item.Id,
+            handle,
+            pageIdx,
+            placement.DestRectMm,
+            placement.AutoDestRectMm,
+            placement.Rotated90,
+            placement.HasManualOffset,
+            _collageResult);
+    }
+
+    public void OnCollageTileResized(string tileKey, double newScalePercent)
+    {
+        if (string.IsNullOrEmpty(tileKey)) return;
+        int sep = tileKey.IndexOf('#');
+        string itemId = sep > 0 ? tileKey[..sep] : tileKey;
+        var vm = QueueItems.FirstOrDefault(q => string.Equals(q.Id, itemId, StringComparison.Ordinal));
+        if (vm is null) return;
+
+        double clamped = Math.Round(Math.Clamp(newScalePercent, CollageItemLayout.MinScalePercent, CollageItemLayout.MaxScalePercent), 1);
+        if (Math.Abs(vm.Model.CollageLayout.ScalePercent - clamped) < 0.05) return;
+
+        if (SelectedItem != vm)
+        {
+            SelectedItem = vm;
+            SelectedCollageTileKey = tileKey;
+        }
+
+        vm.Model.CollageLayout.ScalePercent = clamped;
+        vm.NotifyMetadataChanged();
+        _collageItemScalePercent = clamped;
+        OnPropertyChanged(nameof(CollageItemScalePercent));
+        OnPropertyChanged(nameof(IsCollageScaleModified));
+
+        if (_activeResizeSession is { } session &&
+            string.Equals(session.TileKey, tileKey, StringComparison.Ordinal))
+        {
+            var pageMargin = BuildPageMargin();
+            var (baseW, baseH) = CollagePacker.GetContainerFitBase(vm.Model, _settings.CollageSettings, pageMargin);
+            double newUnrotW = Math.Max(1.0, baseW * (clamped / 100.0));
+            double newUnrotH = Math.Max(1.0, baseH * (clamped / 100.0));
+            var sheetRect = new RectMm(
+                0, 0,
+                Math.Max(20.0, _settings.CollageSettings.SheetWidthMm),
+                Math.Max(20.0, _settings.CollageSettings.SheetHeightMm));
+
+            var (anchoredX, anchoredY, effRot90) = CollagePacker.ComputeAnchoredResizePosition(
+                session.StartDestRectMm,
+                session.StartRotated90,
+                newUnrotW,
+                newUnrotH,
+                sheetRect,
+                session.Handle);
+
+            bool hasExistingPinnedPos =
+                _settings.CollageSettings.ManualOffsets.TryGetValue(tileKey, out var existingManual) &&
+                existingManual.HasExplicitPosition;
+
+            if (IsCollageMoveUnlocked || hasExistingPinnedPos)
+            {
+                _settings.CollageSettings.ManualOffsets[tileKey] = new CollageTileOffset
+                {
+                    OffsetXMm = Math.Round(anchoredX - session.StartAutoDestRectMm.X, 2),
+                    OffsetYMm = Math.Round(anchoredY - session.StartAutoDestRectMm.Y, 2),
+                    PositionXMm = anchoredX,
+                    PositionYMm = anchoredY,
+                    PageIndex = session.StartPageIndex,
+                    Rotated90 = effRot90
+                };
+                OnPropertyChanged(nameof(HasManualCollageOffsets));
+            }
+
+            ApplyLiveCollageResizePreview(
+                session, vm.Model, clamped, baseW, baseH, newUnrotW, newUnrotH,
+                anchoredX, anchoredY, effRot90, sheetRect);
+            return;
+        }
+
+        RecalculatePreview();
+    }
+
+    public void OnCollageTileResizeEnded(string tileKey)
+    {
+        bool hadSession = _activeResizeSession is not null;
+        _activeResizeSession = null;
+        if (!hadSession) return;
+
+        RecalculatePreview();
+
+        if (!string.IsNullOrEmpty(tileKey))
+        {
+            if (_settings.CollageSettings.ManualOffsets.TryGetValue(tileKey, out var manual) &&
+                manual.HasExplicitPosition &&
+                FindCollagePlacement(tileKey) is { } updated)
+            {
+                manual.OffsetXMm = Math.Round(updated.DestRectMm.X - updated.AutoDestRectMm.X, 2);
+                manual.OffsetYMm = Math.Round(updated.DestRectMm.Y - updated.AutoDestRectMm.Y, 2);
+            }
+
+            JumpToCollagePageContaining(tileKey, SelectedItem?.Id);
+        }
+
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+        OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+        OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+        RelayCommand.RaiseCanExecuteChanged();
+    }
+
+    private void ApplyLiveCollageResizePreview(
+        CollageResizeSession session,
+        PrintPageItem resizedItem,
+        double newScalePct,
+        double fitBaseW,
+        double fitBaseH,
+        double newUnrotW,
+        double newUnrotH,
+        double anchoredX,
+        double anchoredY,
+        bool anchoredRot90,
+        RectMm sheetRect)
+    {
+        var liveResult = new CollageLayoutResult();
+        foreach (var frozenPage in session.FrozenResult.Pages)
+        {
+            var page = new CollagePage
+            {
+                PageIndex = frozenPage.PageIndex,
+                SheetRectMm = frozenPage.SheetRectMm,
+                PrintableRectMm = frozenPage.PrintableRectMm,
+                HardwarePrintableRectMm = frozenPage.HardwarePrintableRectMm,
+                PageMargin = frozenPage.PageMargin.Clone(),
+                PrinterMargin = frozenPage.PrinterMargin.Clone()
+            };
+
+            foreach (var pl in frozenPage.Placements)
+            {
+                if (string.Equals(pl.TileKey, session.TileKey, StringComparison.Ordinal))
+                {
+                    double drawW = anchoredRot90 ? newUnrotH : newUnrotW;
+                    double drawH = anchoredRot90 ? newUnrotW : newUnrotH;
+                    var dest = new RectMm(anchoredX, anchoredY, drawW, drawH);
+                    page.Placements.Add(new CollagePlacement
+                    {
+                        TileKey = pl.TileKey,
+                        Item = resizedItem,
+                        AutoDestRectMm = pl.AutoDestRectMm,
+                        DestRectMm = dest,
+                        ImageRectMm = dest,
+                        SourceCropSubRect = pl.SourceCropSubRect,
+                        Rotated90 = anchoredRot90,
+                        ScaleFactor = 1.0,
+                        ScalePercent = newScalePct,
+                        FitBaseWidthMm = fitBaseW,
+                        FitBaseHeightMm = fitBaseH,
+                        HasManualOffset = IsCollageMoveUnlocked || session.StartHasManualOffset
+                    });
+                }
+                else if (string.Equals(pl.Item.Id, session.ItemId, StringComparison.Ordinal))
+                {
+                    bool sibRot = pl.Rotated90 &&
+                                  newUnrotH <= sheetRect.Width + 0.05 &&
+                                  newUnrotW <= sheetRect.Height + 0.05;
+                    double sibW = sibRot ? newUnrotH : newUnrotW;
+                    double sibH = sibRot ? newUnrotW : newUnrotH;
+                    double sibX = Math.Clamp(pl.DestRectMm.X, 0.0, Math.Max(0.0, sheetRect.Width - sibW));
+                    double sibY = Math.Clamp(pl.DestRectMm.Y, 0.0, Math.Max(0.0, sheetRect.Height - sibH));
+                    var sibDest = new RectMm(sibX, sibY, sibW, sibH);
+                    page.Placements.Add(new CollagePlacement
+                    {
+                        TileKey = pl.TileKey,
+                        Item = resizedItem,
+                        AutoDestRectMm = pl.AutoDestRectMm,
+                        DestRectMm = sibDest,
+                        ImageRectMm = sibDest,
+                        SourceCropSubRect = pl.SourceCropSubRect,
+                        Rotated90 = sibRot,
+                        ScaleFactor = 1.0,
+                        ScalePercent = newScalePct,
+                        FitBaseWidthMm = fitBaseW,
+                        FitBaseHeightMm = fitBaseH,
+                        HasManualOffset = pl.HasManualOffset
+                    });
+                }
+                else
+                {
+                    page.Placements.Add(pl);
+                }
+            }
+
+            liveResult.Pages.Add(page);
+        }
+
+        _collageResult = liveResult;
+        OnPropertyChanged(nameof(ActiveCollagePage));
+        OnPropertyChanged(nameof(PreflightImageText));
+        OnPropertyChanged(nameof(PreflightDpiText));
+        OnPropertyChanged(nameof(PreflightDpiLevel));
+        OnPropertyChanged(nameof(IsClippedByPrinterMargin));
+        OnPropertyChanged(nameof(ClipWarningText));
+        SyncCollageSelectedReadout();
+        RenderVersion++;
+    }
+
+    private void IncludeSelectedInCollage()
+    {
+        if (SelectedItem is null || SelectedItem.IsSelected) return;
+        SelectedItem.IsSelected = true;
+        JumpToCollagePageContaining(_selectedCollageTileKey, SelectedItem.Id);
+        StatusMessage = $"Included '{SelectedItem.DisplayName}' in the collage.";
+    }
+
+    private CollagePlacement? FindCollagePlacement(string? tileKey)
+    {
+        if (string.IsNullOrEmpty(tileKey)) return null;
+        return _collageResult.Pages
+            .SelectMany(p => p.Placements)
+            .FirstOrDefault(pl => string.Equals(pl.TileKey, tileKey, StringComparison.Ordinal));
+    }
+
+    private (CollagePlacement Placement, int PageIndex)? FindCollagePlacementWithPage(string? tileKey)
+    {
+        if (string.IsNullOrEmpty(tileKey)) return null;
+        for (int i = 0; i < _collageResult.Pages.Count; i++)
+        {
+            var hit = _collageResult.Pages[i].Placements
+                .FirstOrDefault(pl => string.Equals(pl.TileKey, tileKey, StringComparison.Ordinal));
+            if (hit is not null)
+            {
+                return (hit, i);
+            }
+        }
+        return null;
+    }
+
+    private CollagePlacement? FindSelectedCollagePlacement()
+    {
+        if (SelectedItem is null) return null;
+        var exact = FindCollagePlacement(ActiveCollageTileKey);
+        if (exact is not null && string.Equals(exact.Item.Id, SelectedItem.Id, StringComparison.Ordinal))
+        {
+            return exact;
+        }
+        return _collageResult.Pages
+            .SelectMany(p => p.Placements)
+            .FirstOrDefault(pl => string.Equals(pl.Item.Id, SelectedItem.Id, StringComparison.Ordinal));
+    }
+
+    private void JumpToCollagePageContaining(string? tileKey, string? itemId)
+    {
+        int pageIdx = -1;
+        if (!string.IsNullOrEmpty(tileKey))
+        {
+            pageIdx = _collageResult.Pages.FindIndex(p =>
+                p.Placements.Any(pl => string.Equals(pl.TileKey, tileKey, StringComparison.Ordinal)));
+        }
+        if (pageIdx < 0 && !string.IsNullOrEmpty(itemId))
+        {
+            pageIdx = _collageResult.Pages.FindIndex(p =>
+                p.Placements.Any(pl => string.Equals(pl.Item.Id, itemId, StringComparison.Ordinal)));
+        }
+        if (pageIdx >= 0 && pageIdx != _collagePageIndex)
+        {
+            CollagePageIndex = pageIdx;
+        }
+    }
+
+    private sealed record CollageResizeSession(
+        string TileKey,
+        string ItemId,
+        CollageResizeHandle Handle,
+        int StartPageIndex,
+        RectMm StartDestRectMm,
+        RectMm StartAutoDestRectMm,
+        bool StartRotated90,
+        bool StartHasManualOffset,
+        CollageLayoutResult FrozenResult);
+
+    private void ResetSelectedCollageTileOffset()
+    {
+        string? key = ActiveCollageTileKey;
+        if (string.IsNullOrEmpty(key)) return;
+        if (_settings.CollageSettings.ManualOffsets.Remove(key))
+        {
+            OnPropertyChanged(nameof(HasManualCollageOffsets));
+            OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+            OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+            OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+            RecalculatePreview();
+            RelayCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    private void ApplyCollageScaleToAll()
+    {
+        if (SelectedItem is null) return;
+        double scale = SelectedItem.Model.CollageLayout.ScalePercent;
+        foreach (var q in QueueItems)
+        {
+            q.Model.CollageLayout.ScalePercent = scale;
+            q.NotifyMetadataChanged();
+        }
+        StatusMessage = $"Applied collage scale ({scale:0.#}%) to all {QueueItems.Count} items.";
+        RecalculatePreview();
+    }
+
+    private void FitAllCollageToOnePage()
+    {
+        var targets = QueueItems.Where(q => q.IsSelected).ToList();
+        if (targets.Count == 0) targets = QueueItems.ToList();
+        if (targets.Count == 0) return;
+
+        double optimalScale = CollagePacker.ComputeFitAllOnOnePageScalePercent(
+            targets.Select(q => q.Model).ToList(),
+            _settings.CollageSettings,
+            BuildPageMargin());
+
+        foreach (var q in targets)
+        {
+            q.Model.CollageLayout.ScalePercent = optimalScale;
+            q.NotifyMetadataChanged();
+        }
+        _settings.CollageSettings.ManualOffsets.Clear();
+        _collagePageIndex = 0;
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+        StatusMessage = $"Fitted {targets.Count} item(s) onto 1 {CollageSheetDisplayName} page at {optimalScale:0.#}% scale.";
+        RecalculatePreview();
+        RelayCommand.RaiseCanExecuteChanged();
+    }
+
+    public void NudgeSelectedCollageTile(double dxMm, double dyMm)
+    {
+        if (!IsCollageMode || !IsCollageMoveUnlocked || string.IsNullOrEmpty(SelectedCollageTileKey)) return;
+        var placement = FindCollagePlacement(SelectedCollageTileKey);
+        if (placement is not null)
+        {
+            OnCollageTileMovedToPosition(SelectedCollageTileKey, placement.DestRectMm.X + dxMm, placement.DestRectMm.Y + dyMm);
+        }
+        else
+        {
+            var cur = CollageOffsetLookup(SelectedCollageTileKey);
+            OnCollageTileDragged(SelectedCollageTileKey, cur.X + dxMm, cur.Y + dyMm);
+        }
+    }
+
+    public void ResetCollagePositions()
+    {
+        _settings.CollageSettings.ManualOffsets.Clear();
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+        OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+        OnPropertyChanged(nameof(IsCollageTileOffsetModified));
+        RecalculatePreview();
+        RelayCommand.RaiseCanExecuteChanged();
+        StatusMessage = $"Reset all {CollageSheetDisplayName} collage positions back to Auto-Fit.";
+    }
+
+    private void ApplyCollageSheetPreset(PaperSizeSpec spec)
+    {
+        _settings.CollageSettings.SheetPresetId = spec.Id;
+        _settings.CollageSettings.SheetName = spec.Name;
+        _settings.CollageSettings.SheetWidthMm = spec.WidthMm;
+        _settings.CollageSettings.SheetHeightMm = spec.HeightMm;
+        _settings.CollageSettings.ManualOffsets.Clear();
+        _collagePageIndex = 0;
+        SaveSettings();
+        NotifyCollageSheetChanged();
+        RecalculatePreview();
+        RelayCommand.RaiseCanExecuteChanged();
+        StatusMessage = $"Collage sheet set to '{spec.Name}' ({CollageSheetActiveSummary}).";
+    }
+
+    private void SwapCollageSheetOrientation()
+    {
+        double w = _settings.CollageSettings.SheetWidthMm;
+        double h = _settings.CollageSettings.SheetHeightMm;
+        if (Math.Abs(w - h) < 0.05) return;
+
+        _settings.CollageSettings.SheetWidthMm = h;
+        _settings.CollageSettings.SheetHeightMm = w;
+        _settings.CollageSettings.ManualOffsets.Clear();
+        _collagePageIndex = 0;
+        SaveSettings();
+        NotifyCollageSheetChanged();
+        RecalculatePreview();
+        RelayCommand.RaiseCanExecuteChanged();
+        StatusMessage = $"Swapped collage sheet to {CollageSheetDisplayName} ({CollageSheetActiveSummary}).";
+    }
+
+    private void NotifyCollageSheetChanged()
+    {
+        OnPropertyChanged(nameof(CollageSheetDisplayName));
+        OnPropertyChanged(nameof(CollageSheetOrientationLabel));
+        OnPropertyChanged(nameof(CollageSheetDimensionsText));
+        OnPropertyChanged(nameof(CollageSheetActiveSummary));
+        OnPropertyChanged(nameof(IsSelectedCollageSheetCustom));
+        OnPropertyChanged(nameof(PrintButtonLabel));
+        OnPropertyChanged(nameof(CollageSummaryText));
+        OnPropertyChanged(nameof(CollageLockTooltip));
+        OnPropertyChanged(nameof(EditingFromCollageBannerText));
+        OnPropertyChanged(nameof(PreviewDimensionBadge));
+        OnPropertyChanged(nameof(PreflightPaperText));
+        OnPropertyChanged(nameof(ClipWarningText));
+        OnPropertyChanged(nameof(HasManualCollageOffsets));
+    }
+
+    public void EnterSingleImageEdit(PrintPageItem? item)
+    {
+        if (item is null) return;
+        var vm = QueueItems.FirstOrDefault(q => q.Id == item.Id);
+        if (vm is not null)
+        {
+            EnterSingleImageEdit(vm);
+        }
+    }
+
+    public void EnterSingleImageEdit(QueueItemViewModel? vm)
+    {
+        if (vm is null) return;
+        bool cameFromCollage = WorkflowMode == PrintWorkflowMode.A4Collage || _isEditingItemFromCollage;
+        SelectedItem = vm;
+        WorkflowMode = PrintWorkflowMode.Individual;
+        IsEditingItemFromCollage = cameFromCollage;
+        SelectedInspectorTab = 1; // Focus Image tab directly
+        StatusMessage = cameFromCollage
+            ? $"Editing '{vm.DisplayName}'. Click 'Back to Collage' (or press Esc) when done."
+            : $"Editing '{vm.DisplayName}'.";
+    }
+
+    public void ReturnToCollage()
+    {
+        if (_editDebounceTimer.IsEnabled)
+        {
+            RefreshActivePreviewBitmap();
+        }
+        if (IsCropMode) IsCropMode = false;
+        IsEditingItemFromCollage = false;
+        WorkflowMode = PrintWorkflowMode.A4Collage;
+        SelectedInspectorTab = 0; // Focus Collage Sheet tab
+        StatusMessage = $"Returned to {CollageSheetDisplayName} collage sheet.";
     }
 
     private void SetAllSelected(bool selected)
@@ -1646,8 +2533,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private void RegisterWindowsForm()
     {
         if (string.IsNullOrWhiteSpace(SelectedPrinter)) return;
-        var spec = GetCurrentPaperSpecMm();
-        string defaultName = WindowsFormManager.BuildDefaultFormName(spec.WidthMm, spec.HeightMm);
+        double widthMm;
+        double heightMm;
+        if (IsCollageMode)
+        {
+            widthMm = _settings.CollageSettings.SheetWidthMm;
+            heightMm = _settings.CollageSettings.SheetHeightMm;
+        }
+        else
+        {
+            var spec = GetCurrentPaperSpecMm();
+            widthMm = spec.WidthMm;
+            heightMm = spec.HeightMm;
+        }
+
+        string defaultName = WindowsFormManager.BuildDefaultFormName(widthMm, heightMm);
         var owner = Application.Current.MainWindow;
         string? formName = owner is not null
             ? PromptDialog.Show(owner, "Register Windows Form", "Form name (requires Administrator approval via UAC):", defaultName)
@@ -1655,7 +2555,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         if (string.IsNullOrWhiteSpace(formName)) return;
 
-        var res = WindowsFormManager.RegisterFormElevated(SelectedPrinter, formName, spec.WidthMm, spec.HeightMm);
+        var res = WindowsFormManager.RegisterFormElevated(SelectedPrinter, formName, widthMm, heightMm);
         FormStatusMessage = res.Message;
         StatusMessage = res.Message;
 
@@ -1676,12 +2576,55 @@ public sealed class MainViewModel : INotifyPropertyChanged
             if (p.IsFavorite) FavoritePresets.Add(p);
         }
 
+        CollageSheetPresets.Clear();
+        foreach (var p in PresetSuggestionService.GetCollageSheetPresets(_settings))
+        {
+            CollageSheetPresets.Add(p);
+        }
+
+        var resolvedCollage = PresetSuggestionService.ResolveCollageSheetPreset(_settings.CollageSettings, CollageSheetPresets);
+        bool collageSettingsChanged = false;
+        bool collageDimensionsChanged = false;
+
+        if (!string.Equals(_settings.CollageSettings.SheetPresetId, resolvedCollage.Id, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(_settings.CollageSettings.SheetName, resolvedCollage.Name, StringComparison.Ordinal))
+        {
+            _settings.CollageSettings.SheetPresetId = resolvedCollage.Id;
+            _settings.CollageSettings.SheetName = resolvedCollage.Name;
+            collageSettingsChanged = true;
+        }
+
+        if (!resolvedCollage.Matches(_settings.CollageSettings.SheetWidthMm, _settings.CollageSettings.SheetHeightMm, toleranceMm: 0.5, ignoreOrientation: true))
+        {
+            _settings.CollageSettings.SheetWidthMm = resolvedCollage.WidthMm;
+            _settings.CollageSettings.SheetHeightMm = resolvedCollage.HeightMm;
+            _settings.CollageSettings.ManualOffsets.Clear();
+            _collagePageIndex = 0;
+            collageSettingsChanged = true;
+            collageDimensionsChanged = true;
+        }
+
+        if (collageSettingsChanged)
+        {
+            SaveSettings();
+        }
+
         _suppressUpdates = true;
         _selectedPreset = AllPresets.FirstOrDefault(p => p.Id == prevId) ?? AllPresets.FirstOrDefault();
+        _selectedCollageSheetPreset = CollageSheetPresets.FirstOrDefault(p =>
+            string.Equals(p.Id, resolvedCollage.Id, StringComparison.OrdinalIgnoreCase)) ?? CollageSheetPresets.FirstOrDefault();
         _suppressUpdates = false;
+
         OnPropertyChanged(nameof(SelectedPreset));
         OnPropertyChanged(nameof(IsSelectedPresetFavorite));
         OnPropertyChanged(nameof(FavoriteToggleTooltip));
+        OnPropertyChanged(nameof(SelectedCollageSheetPreset));
+        NotifyCollageSheetChanged();
+
+        if (collageDimensionsChanged && IsCollageMode)
+        {
+            RecalculatePreview();
+        }
     }
 
     private void ApplyPreset(PaperSizeSpec spec)
@@ -2004,6 +2947,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(OffsetXMm));
         OnPropertyChanged(nameof(OffsetYMm));
         OnPropertyChanged(nameof(CollageGapMm));
+        OnPropertyChanged(nameof(CollageItemWidthDisplay));
+        OnPropertyChanged(nameof(CollageItemHeightDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+        OnPropertyChanged(nameof(CollageSheetDimensionsText));
+        OnPropertyChanged(nameof(CollageSheetActiveSummary));
         OnPropertyChanged(nameof(PreviewDimensionBadge));
         OnPropertyChanged(nameof(PreflightPaperText));
         OnPropertyChanged(nameof(PreflightImageText));
@@ -2036,10 +2985,47 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _contrast = m.Edits.Contrast;
         _itemColorMode = m.Edits.ColorMode;
 
+        _collageItemScalePercent = Math.Clamp(m.CollageLayout.ScalePercent, CollageItemLayout.MinScalePercent, CollageItemLayout.MaxScalePercent);
+        var (cBaseW, cBaseH) = CollagePacker.GetContainerFitBase(m, _settings.CollageSettings, BuildPageMargin());
+        _collageItemWidthMm = Math.Round(cBaseW * (_collageItemScalePercent / 100.0), 2);
+        _collageItemHeightMm = Math.Round(cBaseH * (_collageItemScalePercent / 100.0), 2);
+
         _suppressUpdates = false;
 
         OnPropertyChanged(string.Empty); // Sync all inspector bindings cleanly
         UpdateSuggestions();
+    }
+
+    private void SyncCollageSelectedReadout()
+    {
+        if (SelectedItem is null)
+        {
+            _suppressUpdates = true;
+            _collageItemScalePercent = CollageItemLayout.DefaultScalePercent;
+            _collageItemWidthMm = 0;
+            _collageItemHeightMm = 0;
+            _suppressUpdates = false;
+        }
+        else
+        {
+            var m = SelectedItem.Model;
+            double scalePct = Math.Clamp(m.CollageLayout.ScalePercent, CollageItemLayout.MinScalePercent, CollageItemLayout.MaxScalePercent);
+            var (baseW, baseH) = CollagePacker.GetContainerFitBase(m, _settings.CollageSettings, BuildPageMargin());
+            _suppressUpdates = true;
+            _collageItemScalePercent = Math.Round(scalePct, 1);
+            _collageItemWidthMm = Math.Round(baseW * (scalePct / 100.0), 2);
+            _collageItemHeightMm = Math.Round(baseH * (scalePct / 100.0), 2);
+            _suppressUpdates = false;
+        }
+
+        OnPropertyChanged(nameof(SelectedCollageItemName));
+        OnPropertyChanged(nameof(CollageItemScalePercent));
+        OnPropertyChanged(nameof(IsCollageScaleModified));
+        OnPropertyChanged(nameof(CollageItemWidthDisplay));
+        OnPropertyChanged(nameof(CollageItemHeightDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetXDisplay));
+        OnPropertyChanged(nameof(CollageItemOffsetYDisplay));
+        OnPropertyChanged(nameof(IsCollageTileOffsetModified));
     }
 
     private void SyncCustomSizeReadout()
@@ -2103,6 +3089,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 _collagePageIndex = Math.Max(0, _collageResult.Pages.Count - 1);
             }
+            if (SelectedItem is not null &&
+                !string.IsNullOrEmpty(_selectedCollageTileKey) &&
+                _selectedCollageTileKey.StartsWith($"{SelectedItem.Id}#", StringComparison.Ordinal) &&
+                FindCollagePlacement(_selectedCollageTileKey) is null)
+            {
+                var fallbackTile = _collageResult.Pages
+                    .SelectMany(p => p.Placements)
+                    .FirstOrDefault(pl => string.Equals(pl.Item.Id, SelectedItem.Id, StringComparison.Ordinal));
+                if (fallbackTile is not null)
+                {
+                    _selectedCollageTileKey = fallbackTile.TileKey;
+                    OnPropertyChanged(nameof(SelectedCollageTileKey));
+                }
+            }
             OnPropertyChanged(nameof(ActiveCollagePage));
             OnPropertyChanged(nameof(CollagePageCount));
             OnPropertyChanged(nameof(CollagePageIndex));
@@ -2114,10 +3114,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(PreflightDpiText));
             OnPropertyChanged(nameof(PreflightDpiLevel));
             OnPropertyChanged(nameof(ShowEmptyCollagePrompt));
+            OnPropertyChanged(nameof(IsSelectedItemExcludedFromCollage));
             OnPropertyChanged(nameof(PrintButtonLabel));
             OnPropertyChanged(nameof(IsClippedByPrinterMargin));
             OnPropertyChanged(nameof(ClipWarningText));
+            SyncCollageSelectedReadout();
             RenderVersion++;
+            RelayCommand.RaiseCanExecuteChanged();
             return;
         }
 

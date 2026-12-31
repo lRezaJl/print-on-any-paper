@@ -6,6 +6,10 @@ public sealed record PresetSuggestion(PaperSizeSpec Preset, double DistanceMm, s
 
 public static class PresetSuggestionService
 {
+    public const double A6WidthMm = 105.0;
+    public const double A6HeightMm = 148.5;
+    public const double A6AreaMm2 = A6WidthMm * A6HeightMm;
+
     public static IReadOnlyList<PaperSizeSpec> GetBuiltInPresets(IEnumerable<string>? favoriteIds = null)
     {
         var favSet = favoriteIds is null
@@ -73,6 +77,62 @@ public static class PresetSuggestionService
             all.Add(clone);
         }
         return all;
+    }
+
+    public static bool IsLargerThanA6(PaperSizeSpec? spec)
+    {
+        if (spec is null || spec.IsTemporary || spec.WidthMm <= 0 || spec.HeightMm <= 0)
+            return false;
+
+        if (spec.Matches(A6WidthMm, A6HeightMm, toleranceMm: 0.5, ignoreOrientation: true))
+            return false;
+
+        return (spec.WidthMm * spec.HeightMm) > (A6AreaMm2 + 1.0);
+    }
+
+    public static List<PaperSizeSpec> GetCollageSheetPresets(AppSettings settings)
+    {
+        var all = GetAllPresets(settings);
+        var builtIns = all
+            .Where(p => p.IsBuiltIn && IsLargerThanA6(p))
+            .OrderByDescending(p => string.Equals(p.Id, "builtin-a4", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => p.WidthMm * p.HeightMm)
+            .ToList();
+
+        var customs = all
+            .Where(p => !p.IsBuiltIn && IsLargerThanA6(p))
+            .ToList();
+
+        var result = new List<PaperSizeSpec>(builtIns.Count + customs.Count);
+        result.AddRange(builtIns);
+        result.AddRange(customs);
+        return result;
+    }
+
+    public static PaperSizeSpec ResolveCollageSheetPreset(
+        CollageSettings collageSettings,
+        IReadOnlyList<PaperSizeSpec> eligiblePresets)
+    {
+        if (!string.IsNullOrWhiteSpace(collageSettings.SheetPresetId))
+        {
+            var byId = eligiblePresets.FirstOrDefault(p =>
+                string.Equals(p.Id, collageSettings.SheetPresetId, StringComparison.OrdinalIgnoreCase));
+            if (byId is not null)
+                return byId;
+        }
+
+        if (collageSettings.SheetWidthMm > 0 && collageSettings.SheetHeightMm > 0)
+        {
+            var bySize = eligiblePresets.FirstOrDefault(p =>
+                p.Matches(collageSettings.SheetWidthMm, collageSettings.SheetHeightMm, toleranceMm: 0.5, ignoreOrientation: true));
+            if (bySize is not null)
+                return bySize;
+        }
+
+        return eligiblePresets.FirstOrDefault(p =>
+                   string.Equals(p.Id, "builtin-a4", StringComparison.OrdinalIgnoreCase))
+               ?? eligiblePresets.FirstOrDefault()
+               ?? PaperSizeSpec.CreateA4();
     }
 
     public static PresetSuggestion? FindNearestPreset(

@@ -23,6 +23,11 @@ public sealed class PrintPreviewCanvas : FrameworkElement
         None,
         PanCanvas,
         MoveOffset,
+        MoveCollageTile,
+        ResizeCollageNW,
+        ResizeCollageNE,
+        ResizeCollageSW,
+        ResizeCollageSE,
         CropMove,
         CropNW, CropN, CropNE,
         CropW, CropE,
@@ -33,6 +38,10 @@ public sealed class PrintPreviewCanvas : FrameworkElement
     private Point _dragStartMouse;
     private double _dragStartOffsetXMm;
     private double _dragStartOffsetYMm;
+    private string? _dragCollageTileKey;
+    private bool _collageDragMoved;
+    private Rect _dragStartTileRectPx;
+    private double _dragStartCollageScalePct = CollageItemLayout.DefaultScalePercent;
     private double _panOffsetX;
     private double _panOffsetY;
     private double _dragStartPanX;
@@ -54,6 +63,7 @@ public sealed class PrintPreviewCanvas : FrameworkElement
     private Rect _cachedPaperPx;
     private Rect _cachedImagePx;
     private Rect _cachedCropBasePx;
+    private readonly List<(CollagePlacement Placement, Rect DestPx)> _cachedCollageTiles = new();
 
     public static readonly DependencyProperty WorkflowModeProperty =
         DependencyProperty.Register(nameof(WorkflowMode), typeof(PrintWorkflowMode), typeof(PrintPreviewCanvas),
@@ -98,6 +108,18 @@ public sealed class PrintPreviewCanvas : FrameworkElement
     public static readonly DependencyProperty CollageImageLookupProperty =
         DependencyProperty.Register(nameof(CollageImageLookup), typeof(Func<PrintPageItem, ImageSource?>), typeof(PrintPreviewCanvas),
             new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty IsCollageMoveUnlockedProperty =
+        DependencyProperty.Register(nameof(IsCollageMoveUnlocked), typeof(bool), typeof(PrintPreviewCanvas),
+            new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty SelectedCollageTileKeyProperty =
+        DependencyProperty.Register(nameof(SelectedCollageTileKey), typeof(string), typeof(PrintPreviewCanvas),
+            new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty CollageOffsetLookupProperty =
+        DependencyProperty.Register(nameof(CollageOffsetLookup), typeof(Func<string, (double X, double Y)>), typeof(PrintPreviewCanvas),
+            new FrameworkPropertyMetadata(null));
 
     public PrintWorkflowMode WorkflowMode
     {
@@ -165,8 +187,32 @@ public sealed class PrintPreviewCanvas : FrameworkElement
         set => SetValue(CollageImageLookupProperty, value);
     }
 
+    public bool IsCollageMoveUnlocked
+    {
+        get => (bool)GetValue(IsCollageMoveUnlockedProperty);
+        set => SetValue(IsCollageMoveUnlockedProperty, value);
+    }
+
+    public string? SelectedCollageTileKey
+    {
+        get => (string?)GetValue(SelectedCollageTileKeyProperty);
+        set => SetValue(SelectedCollageTileKeyProperty, value);
+    }
+
+    public Func<string, (double X, double Y)>? CollageOffsetLookup
+    {
+        get => (Func<string, (double X, double Y)>?)GetValue(CollageOffsetLookupProperty);
+        set => SetValue(CollageOffsetLookupProperty, value);
+    }
+
     public event Action<double, double>? OffsetDragged;
     public event Action<CropRect>? CropChanged;
+    public event Action<string, double, double>? CollageTileDragged;
+    public event Action<string, CollageResizeHandle>? CollageTileResizeStarted;
+    public event Action<string, double>? CollageTileResized;
+    public event Action<string>? CollageTileResizeEnded;
+    public event Action<string, PrintPageItem>? CollageTileSelected;
+    public event Action<PrintPageItem>? CollageTileDoubleClicked;
 
     public PrintPreviewCanvas()
     {
@@ -347,6 +393,7 @@ public sealed class PrintPreviewCanvas : FrameworkElement
 
     private void RenderCollageView(DrawingContext dc, double canvasW, double canvasH)
     {
+        _cachedCollageTiles.Clear();
         var page = ActiveCollagePage;
         if (page is null || page.Placements.Count == 0)
         {
@@ -370,9 +417,6 @@ public sealed class PrintPreviewCanvas : FrameworkElement
         };
         cutPen.Freeze();
 
-        var frameBgBrush = new SolidColorBrush(Color.FromRgb(250, 250, 252));
-        frameBgBrush.Freeze();
-
         // Draw collage tiles clipped cleanly to sheet bounds: vivid inside hardware printable area,
         // dimmed inside the printer's physical dead zone if user margin enters it.
         dc.PushClip(new RectangleGeometry(sheetPx));
@@ -384,13 +428,13 @@ public sealed class PrintPreviewCanvas : FrameworkElement
                 new RectangleGeometry(hwPrintablePx));
             dc.PushClip(deadZoneRing);
             dc.PushOpacity(0.30);
-            DrawCollageTileImages(dc, page, sheetPx, pxPerMm, frameBgBrush);
+            DrawCollageTileImages(dc, page, sheetPx, pxPerMm);
             dc.Pop();
             dc.Pop();
         }
 
         dc.PushClip(new RectangleGeometry(hwPrintablePx));
-        DrawCollageTileImages(dc, page, sheetPx, pxPerMm, frameBgBrush);
+        DrawCollageTileImages(dc, page, sheetPx, pxPerMm);
         dc.Pop();
         dc.Pop();
 
@@ -417,14 +461,39 @@ public sealed class PrintPreviewCanvas : FrameworkElement
             dc.DrawRectangle(null, marginPen, pageMarginPx);
         }
 
-        // Crisp cut lines & preview-only dimension badges on top
+        // Crisp cut lines, selection highlight & preview-only dimension badges on top
+        var unlockedPen = new Pen(new SolidColorBrush(Color.FromArgb(145, 59, 130, 246)), 1.0)
+        {
+            DashStyle = new DashStyle(new[] { 4.0, 3.0 }, 0)
+        };
+        unlockedPen.Freeze();
+        var selectedPen = new Pen(new SolidColorBrush(Color.FromRgb(37, 99, 235)), 2.0);
+        selectedPen.Freeze();
+        var handlePen = new Pen(new SolidColorBrush(Color.FromRgb(37, 99, 235)), 1.6);
+        handlePen.Freeze();
+
+        Rect? selectedDestPx = null;
+
         foreach (var placement in page.Placements)
         {
             var destPx = MmToPx(placement.DestRectMm, sheetPx, pxPerMm);
+            _cachedCollageTiles.Add((placement, destPx));
 
             if (ShowCutLines)
             {
                 dc.DrawRectangle(null, cutPen, destPx);
+            }
+
+            bool isTileSelected = !string.IsNullOrEmpty(SelectedCollageTileKey) &&
+                                  string.Equals(placement.TileKey, SelectedCollageTileKey, StringComparison.Ordinal);
+            if (isTileSelected)
+            {
+                dc.DrawRectangle(null, selectedPen, destPx);
+                selectedDestPx = destPx;
+            }
+            else if (IsCollageMoveUnlocked)
+            {
+                dc.DrawRectangle(null, unlockedPen, destPx);
             }
 
             if (destPx.Width >= 56 && destPx.Height >= 26)
@@ -443,21 +512,34 @@ public sealed class PrintPreviewCanvas : FrameworkElement
             }
         }
 
+        // Draw corner resize handles on top of all tiles for the currently selected collage tile
+        if (selectedDestPx is Rect sRect && sRect.Width >= 8 && sRect.Height >= 8)
+        {
+            const double hs = 8.0;
+            foreach (var corner in GetCollageCornerPoints(sRect))
+            {
+                dc.DrawRectangle(Brushes.White, handlePen, new Rect(corner.X - hs / 2, corner.Y - hs / 2, hs, hs));
+            }
+        }
+
         DrawSheetDimensionCallouts(dc, sheetPx, sheetW, sheetH);
         DrawRulers(dc, canvasW, canvasH, sheetPx, sheetW, sheetH, pxPerMm);
     }
 
-    private void DrawCollageTileImages(DrawingContext dc, CollagePage page, Rect sheetPx, double pxPerMm, Brush frameBgBrush)
+    private static Point[] GetCollageCornerPoints(Rect r) => new[]
+    {
+        new Point(r.Left, r.Top),
+        new Point(r.Right, r.Top),
+        new Point(r.Left, r.Bottom),
+        new Point(r.Right, r.Bottom)
+    };
+
+    private void DrawCollageTileImages(DrawingContext dc, CollagePage page, Rect sheetPx, double pxPerMm)
     {
         foreach (var placement in page.Placements)
         {
             var destPx = MmToPx(placement.DestRectMm, sheetPx, pxPerMm);
             var imgPx = MmToPx(placement.ImageRectMm, sheetPx, pxPerMm);
-
-            if (placement.SizingSource == CollageSizingSource.ItemPaperFrame)
-            {
-                dc.DrawRectangle(frameBgBrush, null, destPx);
-            }
 
             var src = CollageImageLookup?.Invoke(placement.Item);
             if (src is not null)
@@ -854,6 +936,57 @@ public sealed class PrintPreviewCanvas : FrameworkElement
             return;
         }
 
+        if (WorkflowMode == PrintWorkflowMode.A4Collage)
+        {
+            if (e.ClickCount == 1)
+            {
+                var handleHit = HitTestCollageResizeHandle(pt);
+                if (handleHit is not null)
+                {
+                    _dragMode = handleHit.Value.Mode;
+                    _dragCollageTileKey = handleHit.Value.Placement.TileKey;
+                    _dragStartMouse = pt;
+                    _dragStartTileRectPx = handleHit.Value.DestPx;
+                    _dragStartCollageScalePct = handleHit.Value.Placement.ScalePercent;
+                    CaptureMouse();
+                    Cursor = handleHit.Value.Cursor;
+                    CollageTileResizeStarted?.Invoke(_dragCollageTileKey, MapResizeHandle(_dragMode));
+                    e.Handled = true;
+                    return;
+                }
+            }
+
+            var hit = HitTestCollageTile(pt);
+            if (hit is not null)
+            {
+                if (e.ClickCount == 2)
+                {
+                    if (_dragMode != DragMode.None)
+                    {
+                        EndActiveDrag(releaseCapture: true);
+                    }
+                    CollageTileDoubleClicked?.Invoke(hit.Value.Placement.Item);
+                    e.Handled = true;
+                    return;
+                }
+
+                CollageTileSelected?.Invoke(hit.Value.Placement.TileKey, hit.Value.Placement.Item);
+                if (IsCollageMoveUnlocked)
+                {
+                    _dragMode = DragMode.MoveCollageTile;
+                    _dragCollageTileKey = hit.Value.Placement.TileKey;
+                    _collageDragMoved = false;
+                    _dragStartMouse = pt;
+                    _dragStartOffsetXMm = hit.Value.Placement.DestRectMm.X;
+                    _dragStartOffsetYMm = hit.Value.Placement.DestRectMm.Y;
+                    CaptureMouse();
+                    Cursor = Cursors.SizeAll;
+                }
+                e.Handled = true;
+            }
+            return;
+        }
+
         if (WorkflowMode != PrintWorkflowMode.Individual || ActiveItem is null) return;
         if (IsCropMode)
         {
@@ -897,6 +1030,21 @@ public sealed class PrintPreviewCanvas : FrameworkElement
                 HitTestCrop(pt, ActiveItem.Model.Edits.Crop, out var c);
                 Cursor = c;
             }
+            else if (WorkflowMode == PrintWorkflowMode.A4Collage)
+            {
+                var handleHit = HitTestCollageResizeHandle(pt);
+                if (handleHit is not null)
+                {
+                    Cursor = handleHit.Value.Cursor;
+                }
+                else
+                {
+                    bool overTile = HitTestCollageTile(pt) is not null;
+                    Cursor = overTile
+                        ? (IsCollageMoveUnlocked ? Cursors.SizeAll : Cursors.Hand)
+                        : Cursors.Arrow;
+                }
+            }
             else if (WorkflowMode == PrintWorkflowMode.Individual && ActiveItem is not null && _cachedImagePx.Contains(pt))
             {
                 Cursor = Cursors.SizeAll;
@@ -913,6 +1061,60 @@ public sealed class PrintPreviewCanvas : FrameworkElement
             _panOffsetX = _dragStartPanX + (pt.X - _dragStartMouse.X);
             _panOffsetY = _dragStartPanY + (pt.Y - _dragStartMouse.Y);
             InvalidateVisual();
+            return;
+        }
+
+        if (_dragMode is DragMode.ResizeCollageNW or DragMode.ResizeCollageNE or DragMode.ResizeCollageSW or DragMode.ResizeCollageSE &&
+            !string.IsNullOrEmpty(_dragCollageTileKey))
+        {
+            var startRect = _dragStartTileRectPx;
+            Point anchor;
+            Vector diag;
+            switch (_dragMode)
+            {
+                case DragMode.ResizeCollageNW:
+                    anchor = new Point(startRect.Right, startRect.Bottom);
+                    diag = new Vector(-startRect.Width, -startRect.Height);
+                    break;
+                case DragMode.ResizeCollageNE:
+                    anchor = new Point(startRect.Left, startRect.Bottom);
+                    diag = new Vector(startRect.Width, -startRect.Height);
+                    break;
+                case DragMode.ResizeCollageSW:
+                    anchor = new Point(startRect.Right, startRect.Top);
+                    diag = new Vector(-startRect.Width, startRect.Height);
+                    break;
+                default: // SE
+                    anchor = new Point(startRect.Left, startRect.Top);
+                    diag = new Vector(startRect.Width, startRect.Height);
+                    break;
+            }
+
+            double denom = diag.X * diag.X + diag.Y * diag.Y;
+            double ratio = denom > 1e-3
+                ? ((pt.X - anchor.X) * diag.X + (pt.Y - anchor.Y) * diag.Y) / denom
+                : 1.0;
+            double newScale = Math.Clamp(
+                Math.Round(_dragStartCollageScalePct * Math.Max(0.05, ratio), 1),
+                CollageItemLayout.MinScalePercent,
+                CollageItemLayout.MaxScalePercent);
+            CollageTileResized?.Invoke(_dragCollageTileKey, newScale);
+            return;
+        }
+
+        if (_dragMode == DragMode.MoveCollageTile && !string.IsNullOrEmpty(_dragCollageTileKey))
+        {
+            if (!_collageDragMoved && (pt - _dragStartMouse).Length < 3.0)
+            {
+                return;
+            }
+            _collageDragMoved = true;
+            double dxMm = (pt.X - _dragStartMouse.X) / Math.Max(0.1, _cachedPxPerMm);
+            double dyMm = (pt.Y - _dragStartMouse.Y) / Math.Max(0.1, _cachedPxPerMm);
+            CollageTileDragged?.Invoke(
+                _dragCollageTileKey,
+                Math.Round(_dragStartOffsetXMm + dxMm, 1),
+                Math.Round(_dragStartOffsetYMm + dyMm, 1));
             return;
         }
 
@@ -982,15 +1184,90 @@ public sealed class PrintPreviewCanvas : FrameworkElement
         InvalidateVisual();
     }
 
+    private (DragMode Mode, Cursor Cursor, CollagePlacement Placement, Rect DestPx)? HitTestCollageResizeHandle(Point pt)
+    {
+        if (string.IsNullOrEmpty(SelectedCollageTileKey)) return null;
+        for (int i = _cachedCollageTiles.Count - 1; i >= 0; i--)
+        {
+            var (placement, destPx) = _cachedCollageTiles[i];
+            if (!string.Equals(placement.TileKey, SelectedCollageTileKey, StringComparison.Ordinal))
+                continue;
+
+            const double tol = 9.0;
+            var corners = GetCollageCornerPoints(destPx);
+            DragMode[] modes = { DragMode.ResizeCollageNW, DragMode.ResizeCollageNE, DragMode.ResizeCollageSW, DragMode.ResizeCollageSE };
+            Cursor[] cursors = { Cursors.SizeNWSE, Cursors.SizeNESW, Cursors.SizeNESW, Cursors.SizeNWSE };
+            for (int c = 0; c < corners.Length; c++)
+            {
+                if (Math.Abs(pt.X - corners[c].X) <= tol && Math.Abs(pt.Y - corners[c].Y) <= tol)
+                {
+                    return (modes[c], cursors[c], placement, destPx);
+                }
+            }
+            break;
+        }
+        return null;
+    }
+
+    private (CollagePlacement Placement, Rect DestPx)? HitTestCollageTile(Point pt)
+    {
+        for (int i = _cachedCollageTiles.Count - 1; i >= 0; i--)
+        {
+            if (_cachedCollageTiles[i].DestPx.Contains(pt))
+            {
+                return _cachedCollageTiles[i];
+            }
+        }
+        return null;
+    }
+
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
         if (_dragMode != DragMode.None)
         {
-            _dragMode = DragMode.None;
-            ReleaseMouseCapture();
-            Cursor = Cursors.Arrow;
+            EndActiveDrag(releaseCapture: true);
             e.Handled = true;
         }
     }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        if (_dragMode != DragMode.None)
+        {
+            EndActiveDrag(releaseCapture: false);
+        }
+    }
+
+    private void EndActiveDrag(bool releaseCapture)
+    {
+        bool wasCollageResize = IsCollageResizeMode(_dragMode);
+        string? endedTileKey = _dragCollageTileKey;
+
+        _dragMode = DragMode.None;
+        _dragCollageTileKey = null;
+        _collageDragMoved = false;
+        if (releaseCapture && IsMouseCaptured)
+        {
+            ReleaseMouseCapture();
+        }
+        Cursor = Cursors.Arrow;
+
+        if (wasCollageResize && !string.IsNullOrEmpty(endedTileKey))
+        {
+            CollageTileResizeEnded?.Invoke(endedTileKey);
+        }
+    }
+
+    private static bool IsCollageResizeMode(DragMode mode) =>
+        mode is DragMode.ResizeCollageNW or DragMode.ResizeCollageNE or DragMode.ResizeCollageSW or DragMode.ResizeCollageSE;
+
+    private static CollageResizeHandle MapResizeHandle(DragMode mode) => mode switch
+    {
+        DragMode.ResizeCollageNW => CollageResizeHandle.TopLeft,
+        DragMode.ResizeCollageNE => CollageResizeHandle.TopRight,
+        DragMode.ResizeCollageSW => CollageResizeHandle.BottomLeft,
+        _ => CollageResizeHandle.BottomRight
+    };
 }

@@ -13,6 +13,10 @@ public sealed class QueueItemViewModel : INotifyPropertyChanged
     private ImageSource? _thumbnail;
     private ImageSource? _previewImage;
     private ImageSource? _uncroppedPreviewImage;
+    private ColorRenderMode? _cachedPreviewColorOverride;
+    private bool _hasCachedPreviewColorOverride;
+    private ColorRenderMode? _cachedUncroppedColorOverride;
+    private bool _hasCachedUncroppedColorOverride;
 
     public QueueItemViewModel(PrintPageItem model)
     {
@@ -54,6 +58,7 @@ public sealed class QueueItemViewModel : INotifyPropertyChanged
     }
 
     public string PaperBadge => $"{Model.PaperSize.WidthMm:0.#} × {Model.PaperSize.HeightMm:0.#} mm";
+    public string CollageScaleBadge => $"Collage {Model.CollageLayout.ScalePercent:0.#}%";
     public string CopiesBadge => Model.Copies > 1 ? $"×{Model.Copies}" : string.Empty;
     public string ResolutionBadge => $"{Model.SourcePixelWidth}×{Model.SourcePixelHeight} px";
 
@@ -69,7 +74,7 @@ public sealed class QueueItemViewModel : INotifyPropertyChanged
 
     public ImageSource? GetPreviewImage(ColorRenderMode? globalOverride = null)
     {
-        if (_previewImage is null)
+        if (_previewImage is null || !_hasCachedPreviewColorOverride || _cachedPreviewColorOverride != globalOverride)
         {
             RefreshPreview(globalOverride);
         }
@@ -78,10 +83,12 @@ public sealed class QueueItemViewModel : INotifyPropertyChanged
 
     public ImageSource? GetUncroppedPreviewImage(ColorRenderMode? globalOverride = null)
     {
-        if (_uncroppedPreviewImage is null)
+        if (_uncroppedPreviewImage is null || !_hasCachedUncroppedColorOverride || _cachedUncroppedColorOverride != globalOverride)
         {
             var bytes = ImageProcessor.RenderEditedPngBytes(Model, 1400, globalOverride, includeCrop: false);
             _uncroppedPreviewImage = DecodeBitmap(bytes);
+            _cachedUncroppedColorOverride = globalOverride;
+            _hasCachedUncroppedColorOverride = true;
         }
         return _uncroppedPreviewImage;
     }
@@ -103,6 +110,8 @@ public sealed class QueueItemViewModel : INotifyPropertyChanged
     {
         _previewImage = null;
         _uncroppedPreviewImage = null;
+        _hasCachedPreviewColorOverride = false;
+        _hasCachedUncroppedColorOverride = false;
     }
 
     public void RefreshPreview(ColorRenderMode? globalOverride = null)
@@ -111,18 +120,23 @@ public sealed class QueueItemViewModel : INotifyPropertyChanged
         {
             var bytes = ImageProcessor.RenderEditedPngBytes(Model, 1400, globalOverride, includeCrop: true);
             _previewImage = DecodeBitmap(bytes);
+            _cachedPreviewColorOverride = globalOverride;
+            _hasCachedPreviewColorOverride = true;
             _uncroppedPreviewImage = null;
+            _hasCachedUncroppedColorOverride = false;
             RefreshThumbnail();
         }
         catch
         {
             _previewImage = null;
+            _hasCachedPreviewColorOverride = false;
         }
     }
 
     public void NotifyMetadataChanged()
     {
         OnPropertyChanged(nameof(PaperBadge));
+        OnPropertyChanged(nameof(CollageScaleBadge));
         OnPropertyChanged(nameof(CopiesBadge));
         OnPropertyChanged(nameof(DisplayName));
     }

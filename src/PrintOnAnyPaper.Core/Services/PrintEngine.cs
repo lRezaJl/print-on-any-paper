@@ -71,7 +71,10 @@ public sealed class PrintEngine
             int copies = Math.Max(1, item.Copies) * Math.Max(1, options.GlobalCopies);
 
             using var doc = CreateBaseDocument(options, $"PrintOnAnyPaper - {item.DisplayName}", i, items.Count);
-            ApplyBaseDriverDevMode(doc, options.BaseDriverDevMode, log);
+            if (options.BaseDriverDevMode is { Length: > 0 })
+                ApplyBaseDriverDevMode(doc, options.BaseDriverDevMode, log);
+            else
+                ApplyCleanPrinterDefaultDevMode(doc, log);
             ApplySourceAndResolution(doc, options, log);
             ApplyColorMode(doc, options.GlobalColorOverride ?? item.Edits.ColorMode, log);
 
@@ -134,26 +137,39 @@ public sealed class PrintEngine
     {
         var activePageMargin = options.PageMargin ?? options.PrinterUnprintableMargin;
         var collage = CollagePacker.Pack(items, options.CollageSettings, activePageMargin, options.PrinterUnprintableMargin);
+        string sheetLabel = options.CollageSettings.DisplaySheetName;
         if (collage.Pages.Count == 0)
         {
-            log.Add("Nothing to place on A4 collage sheet.");
+            log.Add($"Nothing to place on {sheetLabel} collage sheet.");
             return;
         }
 
-        log.Add($"A4 Collage packed {collage.TotalItemsPlaced} item(s) onto {collage.Pages.Count} page(s) " +
-                $"(Source={options.CollageSettings.SizingSource}, Margin={activePageMargin}, Gap={options.CollageSettings.GapMm:0.#} mm, " +
+        log.Add($"{sheetLabel} Collage ({options.CollageSettings.SheetWidthMm:0.#}×{options.CollageSettings.SheetHeightMm:0.#} mm) " +
+                $"packed {collage.TotalItemsPlaced} item(s) onto {collage.Pages.Count} page(s) " +
+                $"(Margin={activePageMargin}, Gap={options.CollageSettings.GapMm:0.#} mm, " +
                 $"CutLines={options.CollageSettings.ShowCutLines}, AutoRotate={options.CollageSettings.AutoRotate}).");
 
-        using var doc = CreateBaseDocument(options, "PrintOnAnyPaper - A4 Collage", 0, 1);
-        ApplyBaseDriverDevMode(doc, options.BaseDriverDevMode, log);
+        using var doc = CreateBaseDocument(options, $"PrintOnAnyPaper - {sheetLabel} Collage", 0, 1);
+        if (options.BaseDriverDevMode is { Length: > 0 })
+            ApplyBaseDriverDevMode(doc, options.BaseDriverDevMode, log);
+        else
+            ApplyCleanPrinterDefaultDevMode(doc, log);
         ApplySourceAndResolution(doc, options, log);
         ApplyColorMode(doc, options.GlobalColorOverride ?? ColorRenderMode.Auto, log);
+
+        double sheetShortMm = Math.Min(options.CollageSettings.SheetWidthMm, options.CollageSettings.SheetHeightMm);
+        double sheetLongMm = Math.Max(options.CollageSettings.SheetWidthMm, options.CollageSettings.SheetHeightMm);
+        bool isA4Sheet = Math.Abs(sheetShortMm - 210.0) <= 1.0 && Math.Abs(sheetLongMm - 297.0) <= 1.0;
+        bool enableA4Fallback = options.EnableA4CompatibilityFallback &&
+                                !isA4Sheet &&
+                                sheetShortMm <= 210.5 &&
+                                sheetLongMm <= 297.5;
 
         var (offsetX, offsetY) = ConfigurePaperOnSettings(
             doc,
             options.CollageSettings.SheetWidthMm,
             options.CollageSettings.SheetHeightMm,
-            enableA4Fallback: false,
+            enableA4Fallback: enableA4Fallback,
             options.CompatibilityTrayAlignment,
             log);
 
@@ -449,21 +465,32 @@ public sealed class PrintEngine
         doc.DefaultPageSettings.Landscape = isLandscape;
         doc.DefaultPageSettings.Margins = new Margins(0, 0, 0, 0);
 
-        // Stage 1: Pick the CLOSEST existing driver paper size within <= 1.0 mm tolerance
+        // Stage 1: Pick the CLOSEST existing fixed driver paper size within <= 1.0 mm tolerance.
+        // Skip DMPAPER_USER (256) generic "Custom" slots so they never shadow real standard/registered forms.
         PaperSize? matchedForm = null;
         double bestErr = double.MaxValue;
+        bool bestIsStandard = false;
         foreach (PaperSize ps in doc.PrinterSettings.PaperSizes)
         {
+            if (ps.RawKind == Win32SpoolerInterop.DMPAPER_USER) continue;
             double wMm = UnitConverter.HundredthsInchToMm(ps.Width);
             double hMm = UnitConverter.HundredthsInchToMm(ps.Height);
             double pShort = Math.Min(wMm, hMm);
             double pLong = Math.Max(wMm, hMm);
             double errS = Math.Abs(pShort - shortMm);
             double errL = Math.Abs(pLong - longMm);
-            if (errS <= 1.0 && errL <= 1.0 && (errS + errL) < bestErr)
+            if (errS <= 1.0 && errL <= 1.0)
             {
-                bestErr = errS + errL;
-                matchedForm = ps;
+                double totalErr = errS + errL;
+                bool isStandard = ps.Kind != PaperKind.Custom;
+                if (matchedForm is null ||
+                    totalErr < bestErr - 0.05 ||
+                    (Math.Abs(totalErr - bestErr) <= 0.05 && isStandard && !bestIsStandard))
+                {
+                    bestErr = totalErr;
+                    bestIsStandard = isStandard;
+                    matchedForm = ps;
+                }
             }
         }
 
@@ -471,7 +498,10 @@ public sealed class PrintEngine
         {
             doc.DefaultPageSettings.PaperSize = matchedForm;
             bool formIsLandscape = matchedForm.Width > matchedForm.Height;
-            doc.DefaultPageSettings.Landscape = isLandscape ^ formIsLandscape;
+            bool effectiveLandscape = isLandscape ^ formIsLandscape;
+            doc.DefaultPageSettings.Landscape = effectiveLandscape;
+            // Synchronize driver-private DEVMODE (e.g. Canon UFR II / MF210 Output Size) with the selected form.
+            TryApplyMatchedFormDevMode(doc, matchedForm, effectiveLandscape, log);
             double mw = UnitConverter.HundredthsInchToMm(matchedForm.Width);
             double mh = UnitConverter.HundredthsInchToMm(matchedForm.Height);
             log.AppliedStrategy = "Stage 1: Existing Form";
@@ -496,7 +526,7 @@ public sealed class PrintEngine
         if (enableA4Fallback)
         {
             bool useLandscapeA4 = effectiveWidthMm > 210.0 && effectiveHeightMm <= 210.0;
-            SelectA4Paper(doc, useLandscapeA4);
+            SelectA4Paper(doc, useLandscapeA4, log);
             double a4Width = useLandscapeA4 ? 297.0 : 210.0;
             double offsetX = trayAlignment switch
             {
@@ -521,19 +551,214 @@ public sealed class PrintEngine
         return (0.0, 0.0);
     }
 
-    private static void SelectA4Paper(PrintDocument doc, bool landscape = false)
+    private static void SelectA4Paper(PrintDocument doc, bool landscape = false, PrintDiagnosticLog? log = null)
     {
         foreach (PaperSize ps in doc.PrinterSettings.PaperSizes)
         {
             if (ps.Kind == PaperKind.A4)
             {
                 doc.DefaultPageSettings.PaperSize = ps;
-                doc.DefaultPageSettings.Landscape = landscape ^ (ps.Width > ps.Height);
+                bool effectiveLandscape = landscape ^ (ps.Width > ps.Height);
+                doc.DefaultPageSettings.Landscape = effectiveLandscape;
+                if (log is not null)
+                {
+                    TryApplyMatchedFormDevMode(doc, ps, effectiveLandscape, log);
+                }
                 return;
             }
         }
         doc.DefaultPageSettings.PaperSize = new PaperSize("A4", 827, 1169);
         doc.DefaultPageSettings.Landscape = landscape;
+    }
+
+    /// <summary>
+    /// Seeds PrintDocument with the printer's clean global default DEVMODE (PRINTER_INFO_8) so stale
+    /// per-user driver-private settings (such as Canon MF210's pinned Output Paper Size or scaling)
+    /// do not override the requested sheet size when printing A4 Collage or custom paper sizes.
+    /// </summary>
+    private static void ApplyCleanPrinterDefaultDevMode(PrintDocument doc, PrintDiagnosticLog log)
+    {
+        string printerName = doc.PrinterSettings.PrinterName;
+        if (string.IsNullOrWhiteSpace(printerName)) return;
+
+        IntPtr hPrinter = IntPtr.Zero;
+        IntPtr pInfoBuf = IntPtr.Zero;
+        IntPtr hGlobal = IntPtr.Zero;
+        try
+        {
+            if (!Win32SpoolerInterop.OpenPrinterW(printerName, out hPrinter, IntPtr.Zero))
+                return;
+
+            Win32SpoolerInterop.GetPrinterW(hPrinter, 8, IntPtr.Zero, 0, out uint needed);
+            if (needed == 0) return;
+
+            pInfoBuf = Marshal.AllocHGlobal((int)needed);
+            if (!Win32SpoolerInterop.GetPrinterW(hPrinter, 8, pInfoBuf, needed, out _))
+                return;
+
+            var pi8 = Marshal.PtrToStructure<Win32SpoolerInterop.PRINTER_INFO_8>(pInfoBuf);
+            if (pi8.pDevMode == IntPtr.Zero) return;
+
+            var dm = Marshal.PtrToStructure<Win32SpoolerInterop.DEVMODEW>(pi8.pDevMode);
+            int totalLen = dm.dmSize + dm.dmDriverExtra;
+            if (dm.dmSize <= 0 || totalLen <= 0 || totalLen > 1024 * 1024) return;
+
+            hGlobal = Win32SpoolerInterop.GlobalAlloc(Win32SpoolerInterop.GMEM_MOVEABLE, (UIntPtr)totalLen);
+            if (hGlobal == IntPtr.Zero) return;
+
+            IntPtr pDest = Win32SpoolerInterop.GlobalLock(hGlobal);
+            if (pDest == IntPtr.Zero) return;
+            try
+            {
+                byte[] bytes = new byte[totalLen];
+                Marshal.Copy(pi8.pDevMode, bytes, 0, totalLen);
+                Marshal.Copy(bytes, 0, pDest, totalLen);
+            }
+            finally
+            {
+                Win32SpoolerInterop.GlobalUnlock(hGlobal);
+            }
+
+            doc.PrinterSettings.SetHdevmode(hGlobal);
+            doc.DefaultPageSettings.SetHdevmode(hGlobal);
+            log.Add($"Seeded clean global printer default DEVMODE (PRINTER_INFO_8, {totalLen} bytes, default dmPaperSize={dm.dmPaperSize}).");
+        }
+        catch (Exception ex)
+        {
+            log.Add($"Notice: Could not read global printer default DEVMODE (PRINTER_INFO_8): {ex.Message}");
+        }
+        finally
+        {
+            if (hGlobal != IntPtr.Zero) Win32SpoolerInterop.GlobalFree(hGlobal);
+            if (pInfoBuf != IntPtr.Zero) Marshal.FreeHGlobal(pInfoBuf);
+            if (hPrinter != IntPtr.Zero) Win32SpoolerInterop.ClosePrinter(hPrinter);
+        }
+    }
+
+    /// <summary>
+    /// Runs DocumentPropertiesW(DM_IN_BUFFER | DM_OUT_BUFFER) for a Stage 1 matched form so drivers
+    /// that track separate Page Size and Output Size inside dmDriverExtra (e.g. Canon MF210 / UFR II)
+    /// synchronize both to the exact requested form at 100% scale.
+    /// </summary>
+    private static bool TryApplyMatchedFormDevMode(
+        PrintDocument doc,
+        PaperSize matchedForm,
+        bool isLandscape,
+        PrintDiagnosticLog log)
+    {
+        if (matchedForm.RawKind <= 0 || matchedForm.RawKind == Win32SpoolerInterop.DMPAPER_USER)
+            return false;
+
+        string printerName = doc.PrinterSettings.PrinterName;
+        IntPtr hDevMode = IntPtr.Zero;
+        IntPtr hPrinter = IntPtr.Zero;
+        IntPtr pDevOut = IntPtr.Zero;
+
+        try
+        {
+            hDevMode = doc.PrinterSettings.GetHdevmode(doc.DefaultPageSettings);
+            if (hDevMode == IntPtr.Zero) return false;
+
+            IntPtr pDevIn = Win32SpoolerInterop.GlobalLock(hDevMode);
+            if (pDevIn == IntPtr.Zero) return false;
+            bool isLocked = true;
+
+            try
+            {
+                var dm = Marshal.PtrToStructure<Win32SpoolerInterop.DEVMODEW>(pDevIn);
+                dm.dmFields &= ~(Win32SpoolerInterop.DM_PAPERWIDTH | Win32SpoolerInterop.DM_PAPERLENGTH);
+                dm.dmFields |= Win32SpoolerInterop.DM_PAPERSIZE |
+                               Win32SpoolerInterop.DM_ORIENTATION |
+                               Win32SpoolerInterop.DM_SCALE;
+                dm.dmPaperSize = (short)matchedForm.RawKind;
+                dm.dmOrientation = isLandscape
+                    ? Win32SpoolerInterop.DMORIENT_LANDSCAPE
+                    : Win32SpoolerInterop.DMORIENT_PORTRAIT;
+                dm.dmScale = 100;
+
+                if (!string.IsNullOrWhiteSpace(matchedForm.PaperName))
+                {
+                    string formName = matchedForm.PaperName.Length > 31
+                        ? matchedForm.PaperName[..31]
+                        : matchedForm.PaperName;
+                    dm.dmFields |= Win32SpoolerInterop.DM_FORMNAME;
+                    dm.dmFormName = formName;
+                }
+
+                Marshal.StructureToPtr(dm, pDevIn, false);
+
+                if (!Win32SpoolerInterop.OpenPrinterW(printerName, out hPrinter, IntPtr.Zero))
+                    return false;
+
+                int requiredOutSize = Win32SpoolerInterop.DocumentPropertiesW(
+                    IntPtr.Zero, hPrinter, printerName, IntPtr.Zero, IntPtr.Zero, 0);
+                int hGlobalSize = (int)Win32SpoolerInterop.GlobalSize(hDevMode);
+                int structTotal = dm.dmSize + dm.dmDriverExtra;
+                int bufSize = Math.Max(requiredOutSize, Math.Max(hGlobalSize, structTotal));
+                if (bufSize <= 0) return false;
+
+                pDevOut = Marshal.AllocHGlobal(bufSize);
+                int rc = Win32SpoolerInterop.DocumentPropertiesW(
+                    IntPtr.Zero,
+                    hPrinter,
+                    printerName,
+                    pDevOut,
+                    pDevIn,
+                    Win32SpoolerInterop.DM_IN_BUFFER | Win32SpoolerInterop.DM_OUT_BUFFER);
+                if (rc < 0) return false;
+
+                var validated = Marshal.PtrToStructure<Win32SpoolerInterop.DEVMODEW>(pDevOut);
+                int fullValidatedLen = Math.Min(bufSize, Math.Max(0, validated.dmSize + validated.dmDriverExtra));
+                if (fullValidatedLen <= 0) return false;
+
+                IntPtr hNewDevMode = Win32SpoolerInterop.GlobalAlloc(
+                    Win32SpoolerInterop.GMEM_MOVEABLE,
+                    (UIntPtr)fullValidatedLen);
+                if (hNewDevMode == IntPtr.Zero) return false;
+
+                try
+                {
+                    IntPtr pNew = Win32SpoolerInterop.GlobalLock(hNewDevMode);
+                    if (pNew == IntPtr.Zero) return false;
+                    try
+                    {
+                        byte[] fullBytes = new byte[fullValidatedLen];
+                        Marshal.Copy(pDevOut, fullBytes, 0, fullValidatedLen);
+                        Marshal.Copy(fullBytes, 0, pNew, fullValidatedLen);
+                    }
+                    finally
+                    {
+                        Win32SpoolerInterop.GlobalUnlock(hNewDevMode);
+                    }
+
+                    Win32SpoolerInterop.GlobalUnlock(hDevMode);
+                    isLocked = false;
+                    doc.PrinterSettings.SetHdevmode(hNewDevMode);
+                    doc.DefaultPageSettings.SetHdevmode(hNewDevMode);
+                    log.Add($"Stage 1 DEVMODE sync: dmPaperSize={validated.dmPaperSize}, dmScale={validated.dmScale}%, form='{validated.dmFormName}'.");
+                    return true;
+                }
+                finally
+                {
+                    Win32SpoolerInterop.GlobalFree(hNewDevMode);
+                }
+            }
+            finally
+            {
+                if (isLocked) Win32SpoolerInterop.GlobalUnlock(hDevMode);
+            }
+        }
+        catch (Exception ex)
+        {
+            log.Add($"Stage 1 DEVMODE sync notice: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            if (pDevOut != IntPtr.Zero) Marshal.FreeHGlobal(pDevOut);
+            if (hPrinter != IntPtr.Zero) Win32SpoolerInterop.ClosePrinter(hPrinter);
+            if (hDevMode != IntPtr.Zero) Win32SpoolerInterop.GlobalFree(hDevMode);
+        }
     }
 
     private static void ApplyBaseDriverDevMode(PrintDocument doc, byte[]? devModeBytes, PrintDiagnosticLog log)
@@ -598,10 +823,12 @@ public sealed class PrintEngine
                 dm.dmFields |= Win32SpoolerInterop.DM_PAPERSIZE |
                                Win32SpoolerInterop.DM_PAPERWIDTH |
                                Win32SpoolerInterop.DM_PAPERLENGTH |
-                               Win32SpoolerInterop.DM_ORIENTATION;
+                               Win32SpoolerInterop.DM_ORIENTATION |
+                               Win32SpoolerInterop.DM_SCALE;
                 dm.dmPaperSize = Win32SpoolerInterop.DMPAPER_USER;
                 dm.dmPaperWidth = reqW;
                 dm.dmPaperLength = reqL;
+                dm.dmScale = 100;
                 dm.dmOrientation = isLandscape
                     ? Win32SpoolerInterop.DMORIENT_LANDSCAPE
                     : Win32SpoolerInterop.DMORIENT_PORTRAIT;

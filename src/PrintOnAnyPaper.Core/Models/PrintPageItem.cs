@@ -12,6 +12,7 @@ public sealed class PrintPageItem : IPrintableItem
     public PaperSizeSpec PaperSize { get; set; } = PaperSizeSpec.CreateA6();
     public MarginSpec UserMargin { get; set; } = MarginSpec.Zero();
     public ItemLayoutSettings Layout { get; set; } = new();
+    public CollageItemLayout CollageLayout { get; set; } = new();
     public ImageEditSettings Edits { get; set; } = new();
     public int Copies { get; set; } = 1;
 
@@ -39,6 +40,7 @@ public sealed class PrintPageItem : IPrintableItem
 
     public PrintPageItem CloneSettingsOnly() => new()
     {
+        Id = Id,
         DisplayName = DisplayName,
         SourcePath = SourcePath,
         SourceImageBytes = SourceImageBytes,
@@ -48,6 +50,7 @@ public sealed class PrintPageItem : IPrintableItem
         PaperSize = PaperSize.Clone(),
         UserMargin = UserMargin.Clone(),
         Layout = Layout.Clone(),
+        CollageLayout = CollageLayout.Clone(),
         Edits = Edits.Clone(),
         Copies = Copies
     };
